@@ -20,19 +20,914 @@ Phones, tablets and computers (2in1) are supported. So far the server was tested
 
 ## Setup
 
-1. Unpack the package, for example to `D:\Tools\harmonyos-mcp`.
-2. Copy `Examples\Configuration\harmonyos-mcp.json` next to the program and enter your directories.
-3. Register the server in your MCP client.
+1. Download the package from the [Releases page](https://github.com/KyleCyaN/HarmonyOS-MCP/releases) and unpack it, for example to `D:\Tools\harmonyos-mcp`.
+2. Copy `Examples\Configuration\harmonyos-mcp.json` next to the program and enter your directories; see [Configuration](#configuration).
+3. Register the server in your AI client; see [Connect your AI client](#connect-your-ai-client).
+4. Ask the assistant to run `env_doctor`. It tells what is still missing.
 
-Claude Code:
+## Connect your AI client
 
-```powershell
-claude mcp add --scope user harmonyos -- D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+The server works with every client that can start a local MCP server over stdio. Each client needs the same two things: the path of the program and the path of your configuration file. The examples use `D:\Tools\harmonyos-mcp`; replace it with your directory.
+
+### The common entry
+
+Most clients read a JSON file with this content:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
 ```
 
-Other clients that read a JSON file with `mcpServers` can use the content of `Examples\Configuration\claude-code.mcp.json`.
+- In JSON every `\` of a path is written as `\\`.
+- If the file already contains `mcpServers`, add only the entry `harmonyos` to it and separate the entries with a comma. Do not replace your other servers.
+- `~` stands for your user directory, `%USERPROFILE%`. If a file or directory does not exist yet, create it.
+- The commands below are for PowerShell. The quotes around `'--'` are needed there, because PowerShell otherwise drops the two dashes for clients that were installed with npm. In the Command Prompt write `--` without quotes.
+- One call of a tool takes up to about 50 seconds; longer work continues in the background and is read with `job_status`. The time limit of the client must therefore be at least 60 seconds. The examples set it where the default is short or can be set per server.
+- Set `projectRoots` in the configuration file. Otherwise the server uses the directory in which the client starts it, and that differs between clients.
 
-4. Ask the assistant to run `env_doctor`.
+### Overview
+
+| Client | Where to register |
+|---|---|
+| Claude Code | command `claude mcp add` |
+| Codex (CLI, IDE extension, ChatGPT desktop app) | command `codex mcp add` or `~/.codex/config.toml` |
+| Gemini CLI | command `gemini mcp add` or `~/.gemini/settings.json` |
+| Qwen Code | command `qwen mcp add` or `~/.qwen/settings.json` |
+| Kimi Code | `~/.kimi-code/mcp.json` |
+| GitHub Copilot CLI | command `copilot mcp add` or `~/.copilot/mcp-config.json` |
+| OpenCode | command `opencode mcp add` or `opencode.json` |
+| Grok Build | command `grok mcp add` or `~/.grok/config.toml` |
+| Droid (Factory) | `~/.factory/mcp.json` |
+| Amp | command `amp mcp add` or `~/.config/amp/settings.json` |
+| CodeBuddy Code | command `codebuddy mcp add` or `~/.codebuddy/.mcp.json` |
+| Goose | `%APPDATA%\Block\goose\config\config.yaml` |
+| Cursor | `~/.cursor/mcp.json` |
+| Visual Studio Code (GitHub Copilot) | command `MCP: Add Server` or `~/.copilot/mcp-config.json` |
+| Visual Studio 2022 / 2026 (GitHub Copilot) | `%USERPROFILE%\.mcp.json` |
+| JetBrains AI Assistant (IntelliJ IDEA, CLion and others) | settings page of the IDE |
+| Junie and JetBrains Air | `~/.junie/mcp/mcp.json` |
+| Devin Desktop and Devin CLI | command `devin mcp add` or `%APPDATA%\devin\mcp_config.json` |
+| Google Antigravity | command `agy mcp add` or `~/.gemini/config/mcp_config.json` |
+| Kiro | `~/.kiro/settings/mcp.json` |
+| Trae | Settings → MCP |
+| Qoder | settings, page MCP |
+| Zed | `settings.json` of Zed |
+| Cline | page MCP Servers in the Cline panel |
+| Kilo Code | `~/.config/kilo/kilo.jsonc` |
+| Continue | `.continue/mcpServers` in the project |
+| Claude Desktop | `%APPDATA%\Claude\claude_desktop_config.json` |
+| Cherry Studio | Settings → MCP → MCP Servers |
+| LM Studio | `mcp.json` of LM Studio |
+| Warp | `~/.warp/.mcp.json` |
+
+### Terminal agents
+
+<details>
+<summary><b>Claude Code</b></summary>
+
+Run this in PowerShell:
+
+```powershell
+claude mcp add --scope user harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+`--scope user` makes the server available in all your projects. `--scope project` writes it to `.mcp.json` of the current project instead, so that the team can share it; Claude Code then asks once whether you trust it. Without `--scope` it is registered only for you in the current project.
+
+Content of `.mcp.json` (the same as `Examples\Configuration\claude-code.mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: `claude mcp get harmonyos` in the terminal, or `/mcp` in a session. Remove: `claude mcp remove harmonyos`.
+
+[Official documents](https://code.claude.com/docs/en/mcp)
+
+</details>
+
+<details>
+<summary><b>Codex (CLI, IDE extension, ChatGPT desktop app)</b></summary>
+
+All three share one configuration, so you register the server once. In PowerShell:
+
+```powershell
+codex mcp add harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Or add this to `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.harmonyos]
+command = 'D:\Tools\harmonyos-mcp\harmonyos-mcp.exe'
+args = ['--config', 'D:\Tools\harmonyos-mcp\harmonyos-mcp.json']
+startup_timeout_sec = 30
+tool_timeout_sec = 120
+```
+
+The single quotes keep the backslashes as they are. The default limit for one tool call is 60 seconds; the example raises it. A `.codex/config.toml` inside a project works too, but only if you trust the project.
+
+In the desktop app or the IDE extension you can also use the settings page: MCP servers → Add server → STDIO, enter the program and the two arguments, save and restart.
+
+Check: `codex mcp list` in the terminal, or `/mcp` in Codex.
+
+[Official documents](https://learn.chatgpt.com/docs/extend/mcp)
+
+</details>
+
+<details>
+<summary><b>Gemini CLI</b></summary>
+
+In PowerShell:
+
+```powershell
+gemini mcp add --scope user harmonyos D:\Tools\harmonyos-mcp\harmonyos-mcp.exe '--' --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Without `--scope user` it is registered only for the current project (`.gemini/settings.json`).
+
+Or add this to `~/.gemini/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: enter `/mcp` in the client.
+
+[Official documents](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md)
+
+</details>
+
+<details>
+<summary><b>Qwen Code</b></summary>
+
+In PowerShell:
+
+```powershell
+qwen mcp add --scope user harmonyos D:\Tools\harmonyos-mcp\harmonyos-mcp.exe '--' --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Use `--scope project` to write it to `.qwen/settings.json` of the current project instead.
+
+Or add this to `~/.qwen/settings.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: enter `/mcp` in the client.
+
+[Official documents](https://github.com/QwenLM/qwen-code/blob/main/docs/users/features/mcp.md)
+
+</details>
+
+<details>
+<summary><b>Kimi Code</b></summary>
+
+Add this to `~/.kimi-code/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "toolTimeoutMs": 120000
+    }
+  }
+}
+```
+
+For a single project use `.kimi-code/mcp.json` in the root of the repository. You can also add the server step by step with `/mcp-config` inside Kimi Code.
+
+Check: enter `/mcp` in the client.
+
+The older Kimi CLI, which is no longer maintained, reads `~/.kimi/mcp.json` instead; leave out `toolTimeoutMs` there.
+
+[Official documents](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/customization/mcp.md)
+
+</details>
+
+<details>
+<summary><b>GitHub Copilot CLI</b></summary>
+
+In PowerShell:
+
+```powershell
+copilot mcp add harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Or add this to `~/.copilot/mcp-config.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "type": "local",
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "tools": ["*"]
+    }
+  }
+}
+```
+
+Check: `copilot mcp get harmonyos` in the terminal, or `/mcp` in a session.
+
+[Official documents](https://docs.github.com/en/copilot/how-tos/copilot-cli/customize-copilot/add-mcp-servers)
+
+</details>
+
+<details>
+<summary><b>OpenCode</b></summary>
+
+In PowerShell:
+
+```powershell
+opencode mcp add harmonyos --global '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Without `--global` the server is written to the configuration of the current project.
+
+Or add this to `~/.config/opencode/opencode.json` (all projects) or `opencode.json` in the project. Here the program and its arguments form one list:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "harmonyos": {
+        "type": "local",
+        "command": ["D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe", "--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+      }
+    }
+  }
+}
+```
+
+This is the format of OpenCode 2. OpenCode 1 has no `servers` level: `harmonyos` stands directly under `mcp`.
+
+Check: `opencode mcp list`.
+
+[Official documents](https://opencode.ai/docs/mcp-servers/)
+
+</details>
+
+<details>
+<summary><b>Grok Build</b></summary>
+
+In PowerShell:
+
+```powershell
+grok mcp add harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Or add this to `~/.grok/config.toml`:
+
+```toml
+[mcp_servers.harmonyos]
+command = 'D:\Tools\harmonyos-mcp\harmonyos-mcp.exe'
+args = ['--config', 'D:\Tools\harmonyos-mcp\harmonyos-mcp.json']
+```
+
+With `--scope project` the entry goes to `.grok/config.toml` of the current directory. Grok also reads the servers from `~/.claude.json`, `.cursor/mcp.json` and `.mcp.json`; if the server is already registered there, nothing more is needed.
+
+Check: `grok mcp doctor harmonyos` in the terminal, or `/mcps` in the client.
+
+[Official documents](https://docs.grok.com/build/features/mcp-servers)
+
+</details>
+
+<details>
+<summary><b>Droid (Factory)</b></summary>
+
+Add this to `~/.factory/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+For a single project use `.factory/mcp.json` in its root. Droid reads the file again as soon as it changes.
+
+Check: `droid mcp list` in the terminal, or `/mcp` in Droid.
+
+[Official documents](https://docs.factory.ai/cli/configuration/mcp)
+
+</details>
+
+<details>
+<summary><b>Amp</b></summary>
+
+In PowerShell:
+
+```powershell
+amp mcp add harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Or add this to `~/.config/amp/settings.json`, or to `.amp/settings.json` in the project. The name of the entry contains a dot:
+
+```json
+{
+  "amp.mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+[Official documents](https://ampcode.com/docs/customize/mcp)
+
+</details>
+
+<details>
+<summary><b>CodeBuddy Code</b></summary>
+
+In PowerShell:
+
+```powershell
+codebuddy mcp add --scope user harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Or add this to `~/.codebuddy/.mcp.json` (all projects) or `.mcp.json` in the project:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "type": "stdio",
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: `codebuddy mcp list`.
+
+[Official documents](https://www.codebuddy.cn/docs/cli/mcp)
+
+</details>
+
+<details>
+<summary><b>Goose</b></summary>
+
+Goose calls MCP servers extensions. Add this to `%APPDATA%\Block\goose\config\config.yaml`; if `extensions:` already exists, add only the part below it:
+
+```yaml
+extensions:
+  harmonyos:
+    name: harmonyos
+    type: stdio
+    cmd: 'D:\Tools\harmonyos-mcp\harmonyos-mcp.exe'
+    args:
+      - '--config'
+      - 'D:\Tools\harmonyos-mcp\harmonyos-mcp.json'
+    enabled: true
+    timeout: 300
+```
+
+`timeout` is given in seconds. In the desktop app you can use Extensions → Add custom extension with the type Standard IO instead.
+
+[Official documents](https://goose-docs.ai/docs/getting-started/using-extensions)
+
+</details>
+
+### Editors and IDEs
+
+<details>
+<summary><b>Cursor</b></summary>
+
+Add this to `~/.cursor/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+For a single project use `.cursor/mcp.json` in its root. Cloud agents do not start local programs of your computer, so use a local agent.
+
+Check: open the Customize page; `harmonyos` is listed among the MCP servers with its tools.
+
+[Official documents](https://docs.grok.com/build/agents-window/mcp)
+
+</details>
+
+<details>
+<summary><b>Visual Studio Code (GitHub Copilot)</b></summary>
+
+1. Press `Ctrl+Shift+P` and run `MCP: Add Server`.
+2. Choose Command (stdio) and enter this line:
+
+```text
+D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+3. Enter `harmonyos` as the server ID.
+4. Choose Global and then Copilot Global, so that it works in every workspace.
+5. Confirm the question whether you trust the server.
+
+This writes `~/.copilot/mcp-config.json`, which Copilot CLI uses as well. You can also write the file yourself, or use `.mcp.json` in the root of the workspace:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "type": "stdio",
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Older versions of VS Code, and the Local harness, read `.vscode/mcp.json` in the workspace. There the first key is `servers`:
+
+```json
+{
+  "servers": {
+    "harmonyos": {
+      "type": "stdio",
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: run `Chat: Open Customizations` and open MCP Servers. The tools are used in agent mode.
+
+[Official documents](https://code.visualstudio.com/docs/copilot/customization/mcp-servers)
+
+</details>
+
+<details>
+<summary><b>Visual Studio 2022 / 2026 (GitHub Copilot)</b></summary>
+
+Visual Studio 2022 needs version 17.14 or later. Add this to `%USERPROFILE%\.mcp.json` (all solutions) or to `.mcp.json` next to the solution. The first key is `servers`:
+
+```json
+{
+  "servers": {
+    "harmonyos": {
+      "type": "stdio",
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: open the Copilot chat, choose Agent and open the list of tools; turn the tools of `harmonyos` on.
+
+[Official documents](https://learn.microsoft.com/en-us/visualstudio/ide/mcp-servers)
+
+</details>
+
+<details>
+<summary><b>JetBrains AI Assistant (IntelliJ IDEA, CLion and others)</b></summary>
+
+1. Open Settings → Tools → AI Assistant → Model Context Protocol (MCP).
+2. Click Add, choose the JSON configuration and paste this:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+3. Click OK and then Apply. In the column Level you choose whether the server works in all projects or only in this one.
+
+If the server is already registered in Claude Desktop, Import from Claude takes it over. Check: the icon in the column Status shows the list of tools.
+
+[Official documents](https://www.jetbrains.com/help/ai-assistant/mcp.html)
+
+</details>
+
+<details>
+<summary><b>Junie and JetBrains Air</b></summary>
+
+Add this to `~/.junie/mcp/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+For a single project use `.junie/mcp/mcp.json` in its root. For JetBrains Air put the same content into `~/.jetbrains/mcp/mcp.json` (Settings → AI → Air → MCP Servers → Edit MCPs), reload the list and start a new session.
+
+Check: enter `/mcp` in Junie.
+
+[Official documents](https://junie.jetbrains.com/docs/junie-cli-mcp-configuration.html)
+
+</details>
+
+<details>
+<summary><b>Devin Desktop and Devin CLI</b></summary>
+
+In PowerShell:
+
+```powershell
+devin mcp add -s user harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Without `-s user` the server is registered only for you in the current project; `-s project` shares it with the team through `.devin/mcp_config.json`.
+
+Or add this to `%APPDATA%\devin\mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Check: `devin mcp list` in the terminal, or the page Customize → MCPs in Devin Desktop.
+
+[Official documents](https://docs.devin.ai/cli/extensibility/mcp/configuration)
+
+</details>
+
+<details>
+<summary><b>Google Antigravity</b></summary>
+
+The app, the IDE and the CLI share one file. With the CLI, in PowerShell:
+
+```powershell
+agy mcp add harmonyos '--' D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --config D:\Tools\harmonyos-mcp\harmonyos-mcp.json
+```
+
+Or add this to `~/.gemini/config/mcp_config.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "timeoutSeconds": 120
+    }
+  }
+}
+```
+
+In the IDE you reach the file through Manage MCP Servers → View raw config. For a single project use `.agents/mcp_config.json`.
+
+Check: `agy mcp list` in the terminal, or `/mcp` in the CLI.
+
+[Official documents](https://antigravity.google/docs/mcp)
+
+</details>
+
+<details>
+<summary><b>Kiro</b></summary>
+
+Press `Ctrl+Shift+P`, run `Kiro: Open user MCP config (JSON)` and add this. The file is `~/.kiro/settings/mcp.json`, and Kiro CLI uses it too:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+For a single project use `.kiro/settings/mcp.json`. MCP support must be turned on in the settings (search for "MCP"). Kiro connects again as soon as the file is saved.
+
+[Official documents](https://kiro.dev/docs/mcp/configuration/)
+
+</details>
+
+<details>
+<summary><b>Trae</b></summary>
+
+Open Settings → MCP, choose to add a server manually and paste this. In the agent window choose the local environment first:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "env": {
+        "START_MCP_TIMEOUT_MS": "60000",
+        "RUN_MCP_TIMEOUT_MS": "120000"
+      }
+    }
+  }
+}
+```
+
+The path of the program must not contain spaces. For a single project turn on the project MCP servers on the same page and use `.trae/mcp.json`.
+
+Check: the server appears in the MCP list with its tools; then add it to the agent you use.
+
+[Official documents](https://docs.trae.ai/ide/add-mcp-servers)
+
+</details>
+
+<details>
+<summary><b>Qoder</b></summary>
+
+1. Press `Ctrl+Shift+,` to open the Qoder IDE settings and choose MCP.
+2. On the tab My Servers click + Add and enter this in the file that opens:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+3. Close the file and save it. The link icon means that the server is connected.
+4. In the details of the server set Request Timeout to 60 seconds or more.
+
+[Official documents](https://docs.qoder.com/user-guide/chat/model-context-protocol)
+
+</details>
+
+<details>
+<summary><b>Zed</b></summary>
+
+Open Settings → AI → MCP Servers → Add Server → Add Local Server, or add this to the `settings.json` of Zed. The first key is `context_servers`:
+
+```json
+{
+  "context_servers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "env": {}
+    }
+  }
+}
+```
+
+Check: a green dot next to the server on the same page means that it is active.
+
+[Official documents](https://zed.dev/docs/ai/mcp)
+
+</details>
+
+<details>
+<summary><b>Cline</b></summary>
+
+In the editor click the MCP Servers icon in the Cline panel, open the tab Configure and click Configure MCP Servers. For Cline CLI the file is `~/.cline/data/settings/cline_mcp_settings.json`. Add this:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}
+```
+
+Set the request timeout of the server to one minute or more in its settings.
+
+[Official documents](https://docs.cline.bot/mcp/adding-and-configuring-servers)
+
+</details>
+
+<details>
+<summary><b>Kilo Code</b></summary>
+
+Add this to `~/.config/kilo/kilo.jsonc` (all projects) or `.kilo/kilo.jsonc` in the project. The program and its arguments form one list:
+
+```json
+{
+  "mcp": {
+    "harmonyos": {
+      "type": "local",
+      "command": ["D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe", "--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"],
+      "enabled": true,
+      "timeout": 120000
+    }
+  }
+}
+```
+
+Keep `timeout`: the default of 30 seconds is too short for this server.
+
+Check: Settings → Agent Behaviour → MCP Servers.
+
+[Official documents](https://kilo.ai/docs/automate/mcp/using-in-kilo-code)
+
+</details>
+
+<details>
+<summary><b>Continue</b></summary>
+
+Create `.continue/mcpServers/harmonyos.yaml` in the workspace:
+
+```yaml
+name: HarmonyOS
+version: 0.0.1
+schema: v1
+mcpServers:
+  - name: harmonyos
+    type: stdio
+    command: 'D:\Tools\harmonyos-mcp\harmonyos-mcp.exe'
+    args:
+      - '--config'
+      - 'D:\Tools\harmonyos-mcp\harmonyos-mcp.json'
+```
+
+Instead you can copy `Examples\Configuration\claude-code.mcp.json` into the same directory; Continue reads that format too.
+
+[Official documents](https://docs.continue.dev/customize/deep-dives/mcp)
+
+</details>
+
+### Desktop apps
+
+<details>
+<summary><b>Claude Desktop</b></summary>
+
+1. Open Settings → Developer → Edit Config. This opens the directory with `claude_desktop_config.json`.
+2. Add this to the file:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+3. Quit Claude Desktop completely, also in the system tray, and start it again.
+
+[Official documents](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+
+</details>
+
+<details>
+<summary><b>Cherry Studio</b></summary>
+
+1. Open Settings → MCP → MCP Servers → Add, choose the import from JSON and paste this:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+2. Turn the server on and wait until its state is normal.
+3. Edit your agent and turn the server on under MCP; servers are not assigned to agents automatically.
+
+[Official documents](https://cherryai.com.cn/docs/zh-cn/advanced-basic/extensions/mcp/)
+
+</details>
+
+<details>
+<summary><b>LM Studio</b></summary>
+
+Needs version 0.3.17 or later. Open the tab Program in the right sidebar, choose Install → Edit mcp.json and add this:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+Choose a model that can call tools and has a large context; the descriptions of all tools take up space in it.
+
+[Official documents](https://lmstudio.ai/docs/app/mcp)
+
+</details>
+
+<details>
+<summary><b>Warp</b></summary>
+
+Open Settings → Agents → MCP servers, click + Add and paste this, or write it to `~/.warp/.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}
+```
+
+For a single project use `.warp/.mcp.json` in its root; such a server must be started by hand on the same page. View Logs there shows errors.
+
+[Official documents](https://docs.warp.dev/agents/capabilities/mcp/)
+
+</details>
+
+### Other clients
+
+Look for "MCP", "local server", "command" or "stdio" in the settings of the client and enter:
+
+| Field | Value |
+|---|---|
+| Name | `harmonyos` |
+| Type | stdio (also called local or command) |
+| Command | `D:\Tools\harmonyos-mcp\harmonyos-mcp.exe` |
+| Arguments | `--config` and `D:\Tools\harmonyos-mcp\harmonyos-mcp.json`, as two separate arguments |
+| Environment | empty; `HARMONY_MCP_CONFIG` with the path of the file can replace the two arguments |
+
+Clients that run only in the cloud or in a browser cannot start a program on your computer and therefore cannot use this server.
+
+### Check the connection
+
+1. Restart the client or open a new session.
+2. Look at the list of MCP servers: `harmonyos` must be connected and show its tools.
+3. Ask the assistant: "Run `env_doctor` of harmonyos and tell me what is missing."
+
+### If it does not connect
+
+| Problem | What to do |
+|---|---|
+| The server does not start | Run `D:\Tools\harmonyos-mcp\harmonyos-mcp.exe --version` in PowerShell. It must print the version. If not, the path is wrong or the package was not unpacked completely. |
+| The client reports an error in the file | Check the backslashes (`\\` in JSON), missing commas and the first key: `mcpServers`, `servers`, `mcp` or `context_servers`, depending on the client. |
+| `unknown option --config` when registering | The two dashes got lost. In PowerShell write `'--'`, or edit the file of the client instead. |
+| The program waits and shows nothing when started by hand | This is normal. It waits for messages of a client; press `Ctrl+C` to end it. |
+| Calls end with a timeout | Raise the time limit for tools in the client to 60 seconds or more. |
+| A path is refused | Add the directory to `projectRoots` and restart the client. |
+| The tools are missing in the chat | Switch the chat to its agent mode, turn the tools of `harmonyos` on and open a new session. |
 
 ## Configuration
 
