@@ -58,6 +58,7 @@ Most clients read a JSON file with this content:
 | Claude Code | command `claude mcp add` |
 | Codex (CLI, IDE extension, ChatGPT desktop app) | command `codex mcp add` or `~/.codex/config.toml` |
 | Gemini CLI | command `gemini mcp add` or `~/.gemini/settings.json` |
+| DeepSeek Harness | Plugins → Connectors, or `~/.dsh/cordis.patch.yml` |
 | Qwen Code | command `qwen mcp add` or `~/.qwen/settings.json` |
 | Kimi Code | `~/.kimi-code/mcp.json` |
 | GitHub Copilot CLI | command `copilot mcp add` or `~/.copilot/mcp-config.json` |
@@ -174,6 +175,44 @@ Or add this to `~/.gemini/settings.json`:
 Check: enter `/mcp` in the client.
 
 [Official documents](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md)
+
+</details>
+
+<details>
+<summary><b>DeepSeek Harness</b></summary>
+
+In the desktop app or the web app:
+
+1. Open Plugins and turn on Connectors under the experimental plugins. A tab Connectors appears next to the installed plugins.
+2. Open this tab and click Add MCP server.
+3. Enter `harmonyos` as the name and choose Local command as the connection.
+4. Enter `D:\Tools\harmonyos-mcp\harmonyos-mcp.exe` as the launch command.
+5. Add two arguments, one per line: `--config` and `D:\Tools\harmonyos-mcp\harmonyos-mcp.json`.
+6. Save and confirm that the command may run on your computer.
+
+If the server is already registered in Claude Code or Codex, Import MCP servers on the same tab takes it over.
+
+Without the user interface, for example for `dsh headless`, add this to `~/.dsh/cordis.patch.yml`. It then works in every profile:
+
+```yaml
+- insert:
+    - id: mcp-server-harmonyos
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: harmonyos
+        transport: stdio
+        command: 'D:\Tools\harmonyos-mcp\harmonyos-mcp.exe'
+        args:
+          - '--config'
+          - 'D:\Tools\harmonyos-mcp\harmonyos-mcp.json'
+        toolCallTimeoutMs: 120000
+```
+
+If the file already has entries, add this one to the list; if it contains only `[]`, replace the brackets. For a single profile use `~/.dsh/profiles/<name>/cordis.patch.yml`. Restart DeepSeek Harness afterwards. Use only one of the two ways, because the same server name may not be registered twice.
+
+Check: a server that was added on the tab Connectors has the button Test connection there. In both cases you can ask the assistant to call `mcp__harmonyos__env_doctor`.
+
+[Official documents](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.md)
 
 </details>
 

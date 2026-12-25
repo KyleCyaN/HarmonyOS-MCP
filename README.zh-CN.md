@@ -58,6 +58,7 @@
 | Claude Code | 命令 `claude mcp add` |
 | Codex（CLI、IDE 扩展、ChatGPT 桌面应用） | 命令 `codex mcp add` 或 `~/.codex/config.toml` |
 | Gemini CLI | 命令 `gemini mcp add` 或 `~/.gemini/settings.json` |
+| DeepSeek Harness | 插件 → 连接器，或 `~/.dsh/cordis.patch.yml` |
 | Qwen Code | 命令 `qwen mcp add` 或 `~/.qwen/settings.json` |
 | Kimi Code | `~/.kimi-code/mcp.json` |
 | GitHub Copilot CLI | 命令 `copilot mcp add` 或 `~/.copilot/mcp-config.json` |
@@ -174,6 +175,44 @@ gemini mcp add --scope user harmonyos D:\Tools\harmonyos-mcp\harmonyos-mcp.exe '
 检查：在客户端里输入 `/mcp`。
 
 [官方文档](https://github.com/google-gemini/gemini-cli/blob/main/docs/tools/mcp-server.md)
+
+</details>
+
+<details>
+<summary><b>DeepSeek Harness</b></summary>
+
+在桌面版或网页版里：
+
+1. 打开“插件”，在“实验性插件”下启用“连接器”，“已安装”旁边会多出“连接器”标签。
+2. 打开这个标签，点击“添加 MCP 服务器”。
+3. 名称填 `harmonyos`，连接方式选“本地命令”。
+4. 启动命令填 `D:\Tools\harmonyos-mcp\harmonyos-mcp.exe`。
+5. 添加两个参数，每行一个：`--config` 和 `D:\Tools\harmonyos-mcp\harmonyos-mcp.json`。
+6. 点击“保存”，并确认允许在本机运行这个命令。
+
+如果已经在 Claude Code 或 Codex 里登记过，可以用同一标签里的“导入 MCP 服务器”直接导入。
+
+不用界面时（例如使用 `dsh headless`），在 `~/.dsh/cordis.patch.yml` 中写入以下内容，对所有 profile 生效：
+
+```yaml
+- insert:
+    - id: mcp-server-harmonyos
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: harmonyos
+        transport: stdio
+        command: 'D:\Tools\harmonyos-mcp\harmonyos-mcp.exe'
+        args:
+          - '--config'
+          - 'D:\Tools\harmonyos-mcp\harmonyos-mcp.json'
+        toolCallTimeoutMs: 120000
+```
+
+文件里已有其他条目时，把这一项加进列表；文件里只有 `[]` 时，用它替换方括号。只给某个 profile 用时，写在 `~/.dsh/profiles/<名称>/cordis.patch.yml`。改完后重启 DeepSeek Harness。两种方式只用一种，同一个服务名称不能登记两次。
+
+检查：在“连接器”标签里添加的服务器，可以打开它并点击“测试连接”。两种方式都可以让助手调用 `mcp__harmonyos__env_doctor`。
+
+[官方文档](https://github.com/deepseek-ai/deepseek-harness/blob/master/packages/mcp/mcp-client/README.zh.md)
 
 </details>
 
