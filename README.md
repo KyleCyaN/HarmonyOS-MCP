@@ -20,7 +20,7 @@ Phones, tablets and computers (2in1) are supported. So far the server was tested
 
 ## Setup
 
-1. Download the package from the [Releases page](https://github.com/KyleCyaN/HarmonyOS-MCP/releases) and unpack it, for example to `D:\Tools\harmonyos-mcp`.
+1. Download the package from the [Releases page](https://github.com/KairosophiaLabs/HarmonyOS-MCP/releases) and unpack it, for example to `D:\Tools\harmonyos-mcp`.
 2. Copy `Examples\Configuration\harmonyos-mcp.json` next to the program and enter your directories; see [Configuration](#configuration).
 3. Register the server in your AI client; see [Connect your AI client](#connect-your-ai-client).
 4. Ask the assistant to run `env_doctor`. It tells what is still missing.
@@ -1046,6 +1046,8 @@ The program is `build\release\harmonyos-mcp.exe`, the package is in `build\relea
 
 ## License
 
-Copyright (c) 2026 KyleCyaN
+Copyright (c) 2026 KyleCyaN and xinhe2007
 
 HarmonyOS-MCP is licensed under the [GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+
+This is an independent community project. It is not affiliated with or endorsed by Huawei. HarmonyOS and DevEco Studio are trademarks of Huawei.

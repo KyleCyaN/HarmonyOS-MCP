@@ -20,7 +20,7 @@
 
 ## 安装
 
-1. 从 [Releases 页面](https://github.com/KyleCyaN/HarmonyOS-MCP/releases)下载安装包并解压，例如放到 `D:\Tools\harmonyos-mcp`。
+1. 从 [Releases 页面](https://github.com/KairosophiaLabs/HarmonyOS-MCP/releases)下载安装包并解压，例如放到 `D:\Tools\harmonyos-mcp`。
 2. 把 `Examples\Configuration\harmonyos-mcp.json` 复制到程序旁边，填入自己的目录，见[配置](#配置)。
 3. 在 AI 客户端里登记这个服务，见[接入 AI 客户端](#接入-ai-客户端)。
 4. 让助手运行 `env_doctor`，它会指出还缺什么。
@@ -1046,6 +1046,8 @@ cpack --config build/release/CPackConfig.cmake
 
 ## 许可证
 
-Copyright (c) 2026 KyleCyaN
+Copyright (c) 2026 KyleCyaN and xinhe2007
 
 HarmonyOS-MCP 采用 [GNU 通用公共许可证第 3 版](LICENSE)（仅限第 3 版，`GPL-3.0-only`）。
+
+本项目是独立的社区项目，与华为没有关联，也未获得华为认可。HarmonyOS 和 DevEco Studio 是华为的商标。
