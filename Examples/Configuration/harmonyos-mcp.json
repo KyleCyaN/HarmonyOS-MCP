@@ -1,0 +1,7 @@
+{
+  "projectRoots": ["D:\\HarmonyProjects"],
+  "cacheRoot": "D:\\HarmonyCache",
+  "emulatorImageRoot": "D:\\HarmonyImages",
+  "emulatorInstancePath": "D:\\HarmonyEmulators",
+  "allowDeviceShell": false
+}

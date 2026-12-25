@@ -1,0 +1,8 @@
+/oh_modules/
+/.hvigor/
+/.idea/
+/local.properties
+**/build/
+**/.test/
+**/oh_modules/
+**/oh-package-lock.json5

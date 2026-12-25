@@ -1,0 +1,12 @@
+/build/
+/out/
+/cmake-build-*/
+/.vs/
+/CMakeUserPresets.json
+*.log
+/.orchestra/
+/.claude/
+/AGENTS.md
+/CLAUDE.md
+/.idea/
+*.iml

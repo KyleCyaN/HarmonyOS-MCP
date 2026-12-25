@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "Main module" },
+    { "name": "ability_desc", "value": "Main window" },
+    { "name": "ability_label", "value": "Hello Harmony" },
+    { "name": "title", "value": "Hello Harmony" },
+    { "name": "count", "value": "Count: %d" },
+    { "name": "add", "value": "Add" },
+    { "name": "reset", "value": "Reset" }
+  ]
+}

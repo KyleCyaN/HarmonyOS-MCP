@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "主模块" },
+    { "name": "ability_desc", "value": "主窗口" },
+    { "name": "ability_label", "value": "你好鸿蒙" },
+    { "name": "title", "value": "你好鸿蒙" },
+    { "name": "count", "value": "计数：%d" },
+    { "name": "add", "value": "增加" },
+    { "name": "reset", "value": "重置" }
+  ]
+}

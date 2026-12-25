@@ -1,0 +1,11 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "الوحدة الرئيسية" },
+    { "name": "ability_desc", "value": "النافذة الرئيسية" },
+    { "name": "ability_label", "value": "مرحبا هارموني" },
+    { "name": "title", "value": "مرحبا هارموني" },
+    { "name": "count", "value": "العدد: %d" },
+    { "name": "add", "value": "إضافة" },
+    { "name": "reset", "value": "إعادة ضبط" }
+  ]
+}

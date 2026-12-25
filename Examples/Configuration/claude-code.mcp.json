@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "harmonyos": {
+      "command": "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.exe",
+      "args": ["--config", "D:\\Tools\\harmonyos-mcp\\harmonyos-mcp.json"]
+    }
+  }
+}

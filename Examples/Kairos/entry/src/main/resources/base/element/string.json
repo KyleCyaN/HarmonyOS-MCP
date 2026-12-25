@@ -1,0 +1,7 @@
+{
+  "string": [
+    { "name": "module_desc", "value": "Main module" },
+    { "name": "ability_desc", "value": "Main window" },
+    { "name": "ability_label", "value": "Kairos" }
+  ]
+}
