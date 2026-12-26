@@ -5,3 +5,7 @@
 CMakeLists.txt text eol=lf
 *.json text eol=lf
 *.md text eol=lf
+
+# Count the HarmonyOS sample apps and their build scripts as source.
+Examples/**/*.ets -linguist-documentation
+Examples/**/hvigorfile.ts -linguist-documentation
