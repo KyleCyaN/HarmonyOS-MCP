@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(HarmonyOsMcp VERSION 0.2.1 LANGUAGES CXX)
+project(HarmonyOsMcp VERSION 0.2.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -74,7 +74,8 @@ if(BUILD_TESTING)
     add_dependencies(HarmonyMcpTests ProcessHelper FakeTool HarmonyOsMcp)
 
     add_test(NAME UnitTests COMMAND HarmonyMcpTests)
-    set_tests_properties(UnitTests PROPERTIES TIMEOUT 300
+    # Allow one other suite to release the shared fixtures before the existing 300 s test budget.
+    set_tests_properties(UnitTests PROPERTIES TIMEOUT 600
         PASS_REGULAR_EXPRESSION "[1-9][0-9]* test[(]s[)], 0 failed")
 
     add_test(NAME StyleCheck

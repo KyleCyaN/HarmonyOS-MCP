@@ -386,10 +386,18 @@ ProcessResult RunProcess(const ProcessRequest& request) {
         return result;
     }
 
-    HANDLE inheritedHandles[3];
-    inheritedHandles[0] = nullInput.Get();
-    inheritedHandles[1] = outputWrite.Get();
-    inheritedHandles[2] = errorWrite.Get();
+    Array<HANDLE> inheritedHandles;
+    inheritedHandles.Push(nullInput.Get());
+    inheritedHandles.Push(outputWrite.Get());
+    inheritedHandles.Push(errorWrite.Get());
+    for (HANDLE handle : request.inheritedHandles) {
+        DWORD flags = 0;
+        if (request.keepChildrenAlive || !GetHandleInformation(handle, &flags) || !(flags & HANDLE_FLAG_INHERIT)) {
+            result.systemError = ERROR_INVALID_HANDLE;
+            return result;
+        }
+        inheritedHandles.Push(handle);
+    }
 
     SIZE_T attributeSize = 0;
     InitializeProcThreadAttributeList(nullptr, 1, 0, &attributeSize);
@@ -400,7 +408,7 @@ ProcessResult RunProcess(const ProcessRequest& request) {
         return result;
     }
     if (!UpdateProcThreadAttribute(attributeList.Get(), 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
-                                   inheritedHandles, sizeof(inheritedHandles), nullptr, nullptr)) {
+                                   inheritedHandles.Data(), inheritedHandles.Count() * sizeof(HANDLE), nullptr, nullptr)) {
         result.systemError = GetLastError();
         result.elapsedMilliseconds = GetTickCount64() - startTick;
         return result;
@@ -590,6 +598,11 @@ ProcessResult RunProcess(const ProcessRequest& request) {
 }
 
 DetachedResult StartDetachedProcess(const ProcessRequest& request, uint32_t observeMilliseconds) {
+    if (!request.inheritedHandles.IsEmpty()) {
+        DetachedResult rejected;
+        rejected.systemError = ERROR_INVALID_PARAMETER;
+        return rejected;
+    }
     DetachedResult result;
     if (request.cancelEvent != nullptr && WaitForSingleObject(static_cast<HANDLE>(request.cancelEvent), 0) == WAIT_OBJECT_0) {
         result.systemError = ERROR_CANCELLED;

@@ -36,6 +36,33 @@ String OutputAsTrimmed(const ProcessResult& result) {
 
 }  // namespace
 
+TEST_CASE(ProcessChannelRequiresExplicitInheritance) {
+    Event event;
+    ProcessRequest request = MakeRequest("signal");
+    request.arguments.Push(String::FromInteger(reinterpret_cast<intptr_t>(event.Handle())));
+    request.inheritedHandles.Push(event.Handle());
+    CHECK(RunProcess(request).status == ProcessStatus::StartFailed);
+    REQUIRE(SetHandleInformation(event.Handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+    const ProcessResult allowed = RunProcess(request);
+    CHECK(allowed.status == ProcessStatus::Completed && allowed.exitCode == 0);
+    CHECK(event.IsSignaled());
+    CHECK(!StartDetachedProcess(request, 0).started);
+    request.keepChildrenAlive = true;
+    CHECK(RunProcess(request).status == ProcessStatus::StartFailed);
+}
+
+TEST_CASE(ProcessChannelDoesNotLeakOtherEvents) {
+    Event allowed;
+    Event privateEvent;
+    REQUIRE(SetHandleInformation(allowed.Handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+    REQUIRE(SetHandleInformation(privateEvent.Handle(), HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT));
+    ProcessRequest request = MakeRequest("signal");
+    request.arguments.Push(String::FromInteger(reinterpret_cast<intptr_t>(privateEvent.Handle())));
+    request.inheritedHandles.Push(allowed.Handle());
+    CHECK(RunProcess(request).status == ProcessStatus::Completed);
+    CHECK(!privateEvent.IsSignaled());
+}
+
 TEST_CASE(ProcessCommandLineQuoting) {
     Array<String> arguments;
     PushArgument(arguments, "plain");

@@ -172,6 +172,10 @@ int wmain(int argumentCount, wchar_t** arguments) {
         return 99;
     }
     const wchar_t* mode = arguments[1];
+    if (wcscmp(mode, L"signal") == 0 && argumentCount == 3) {
+        const ULONG_PTR number = static_cast<ULONG_PTR>(wcstoull(arguments[2], nullptr, 10));
+        return SetEvent(reinterpret_cast<HANDLE>(number)) ? 0 : 1;
+    }
     if (wcscmp(mode, L"echo") == 0) {
         return HelperEcho(argumentCount - 2, arguments + 2);
     }

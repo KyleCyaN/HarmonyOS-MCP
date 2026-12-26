@@ -20,6 +20,9 @@ struct ProcessRequest {
     uint32_t timeoutMilliseconds = 60000;         // 0 means no limit
     size_t maximumOutputBytes = 16 * 1024 * 1024; // per stream; the rest is read and dropped
     void* cancelEvent = nullptr;                  // optional event handle
+    // Explicit local IPC handles. The caller owns these through RunProcess.
+    // Only the managed child gets them, never a detached process.
+    Array<void*> inheritedHandles;
     bool keepChildrenAlive = false;               // true: grandchildren survive after the program ends (hdc server)
 };
 

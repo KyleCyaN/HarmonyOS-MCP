@@ -1,10 +1,12 @@
 # HarmonyOS-MCP
 
-[English](README.md) · [v0.2.1 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
+[English](README.md) · [v0.2.2 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
 
-[![HarmonyOS-MCP 构建、操作并测试示例应用 Kairos](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
+[![在鸿蒙模拟器中自动操作 Kairos 窗口和鼠标](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
-服务器在模拟器上构建、操作并测试示例应用 Kairos。点击图片观看完整视频。
+[观看 35 秒 4K 视频](Docs/Demo/kairos-demo.mp4) · [演示指南与采集说明](Docs/Demo/README.md)
+
+演示中，8 个 MCP 工具依次定位 Kairos 窗口、点击统计页、切换到 14 天图表、拖动窗口并回放采集的画面。拖动时，左侧曲线显示 `window_trace` 返回的实际坐标。
 
 一个本地 MCP 服务，让 AI 助手在 Windows 上开发和测试 HarmonyOS NEXT 应用：创建和构建工程、运行模拟器、安装和操作应用、读取日志、运行测试、查询官方文档、检查多语言翻译。
 
@@ -986,7 +988,7 @@ mcpServers:
 
 ## 工具
 
-0.2.1 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
+0.2.2 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
 
 | 类别 | 工具 |
 |---|---|
@@ -1044,6 +1046,10 @@ mcpServers:
 ```
 
 两种采集任务均支持 `durationMs`（50 至 30000）和 `intervalMs`（5 至 5000）。在同一台电脑上用 `startTickMs + tMs` 对齐时间，通过轨迹里的 `queryMs` 和 `manifest.json` 里的 `captureMs` 查看实际耗时。`missedIntervals` 估算错过的采样周期，不能用来计算屏幕掉帧数。轨迹上限为 500 个样本或约 500 kB。帧文件受 768 MiB 和 `maxFrames` 双重限制，默认 180 张，最多 600 张。
+
+使用 `source="emulator"` 时，单个任务会复用隔离的采帧进程和位图缓冲区。高频采集可使用 Windows 图形捕获，系统可能显示窗口边框。只有客户区与捕获区域完全重合时才会读取新的图形帧。短任务、系统不支持图形捕获或没有新画面时，使用 `PrintWindow` 重新取像。每张 BMP 在清单中的 `backend` 为 `graphics` 或 `printWindow`。窗口最小化、尺寸或归属变化时会停止采集。
+
+并发拖拽可先试 `durationMs=2400`、`intervalMs=16`、`waitSeconds=0`，再在同一会话发起拖拽并用 `job_status` 查询。采样间隔是最短请求间隔。用 `1000 × count / elapsedMs` 估算包含写盘的任务平均采样率。静止画面可能相同，采样率和应用实际刷新率可以不同。
 
 ## 示例
 

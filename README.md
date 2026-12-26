@@ -1,10 +1,12 @@
 # HarmonyOS-MCP
 
-[中文说明](README.zh-CN.md) · [v0.2.1 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+[中文说明](README.zh-CN.md) · [v0.2.2 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
-[![HarmonyOS-MCP builds, operates and tests the app Kairos](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
+[![Kairos window and mouse automation on a HarmonyOS emulator](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
-The server builds, operates and tests the example app Kairos on the emulator. Click the picture for the full video.
+[Watch the 35-second 4K video](Docs/Demo/kairos-demo.mp4) · [Demo guide and capture details](Docs/Demo/README.md)
+
+Follow eight MCP tools as they find the Kairos window, click the Stats tab, switch to a 14-day chart, drag the window and replay the recorded frames. The chart beside the drag shows the coordinates returned by `window_trace`.
 
 A local MCP server that lets an AI assistant develop and test HarmonyOS NEXT apps on Windows: create and build projects, run emulators, install and operate apps, read logs, run tests, search the official documents and check translations.
 
@@ -986,7 +988,7 @@ If you omit `projectRoots`, the server uses `HARMONY_MCP_PROJECT_ROOTS`. If that
 
 ## Tools
 
-The 0.2.1 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
+The 0.2.2 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
 
 | Area | Tools |
 |---|---|
@@ -1044,6 +1046,10 @@ To record a drag, send these three calls separately on one connection. Replace t
 ```
 
 Both sampling tools accept `durationMs` (50–30000) and `intervalMs` (5–5000). Align samples on the same host using `startTickMs + tMs`. Inspect `queryMs` in the trace and `captureMs` in `manifest.json` for actual latency. `missedIntervals` estimates skipped sampling periods. It cannot measure display frame drops. A trace holds up to 500 samples or about 500 kB. Frame storage is capped at 768 MiB and `maxFrames` (default 180, maximum 600).
+
+With `source="emulator"`, each job reuses its own isolated worker and bitmap buffer. High-frequency jobs can use Windows Graphics Capture, which may display a window border. The worker reads fresh graphics frames only when the capture bounds match the client area exactly. Short jobs, unsupported systems and intervals without a fresh frame use `PrintWindow` to take a new snapshot. Each BMP entry in the manifest identifies its `backend` as `graphics` or `printWindow`. Capture stops if the window is minimized, resized or changes owner.
+
+For a concurrent drag, try `durationMs=2400`, `intervalMs=16` and `waitSeconds=0`. Start the drag in the same session and poll `job_status`. The interval is the minimum requested spacing. Estimate the job's average sampling rate including writes with `1000 × count / elapsedMs`. Static snapshots can be identical, so this rate can differ from the app's actual refresh rate.
 
 ## Example
 

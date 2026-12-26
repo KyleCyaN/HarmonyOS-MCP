@@ -1,22 +1,28 @@
-# HarmonyOS-MCP v0.2.1
+# HarmonyOS-MCP v0.2.2
 
 [中文发行说明](RELEASE_NOTES.zh-CN.md) · [Changelog](CHANGELOG.md) · [Setup](README.md#setup)
 
-This maintenance release keeps all 47 MCP tools. It improves first-launch UI reads, multilingual screenshots and diagnostics for emulator image downloads.
+This release improves `frame_capture` during concurrent dragging and window tracing. All 47 MCP tools are still available. Existing configurations work without migration.
 
-## Changes
+## Capturing a moving window
 
-- `i18n_screenshots` now waits at least 8 seconds by default after launching the app, up from 3. It checks for a stable target window before capture. If the window is missing and the app has exited, it can relaunch the same entry point once per language. A successful picture from this recovery includes `relaunched: true`. Window ownership, occlusion checks and locale restoration remain in force.
-- `ui_tree` can request up to two more exports after an empty first layout. A malformed export still fails. If a system dialog covers the app, inspect the unfiltered control tree and identify the prompt before acting.
-- `emulator_image_install` distinguishes transfer errors from extraction errors. After confirmation it can retry an interrupted transfer up to twice in a fresh, explicitly configured image store if no files remain. It skips the retry for certificate verification failures, regional restrictions and stores containing files. Check `attempts` and, when present, `retryReason` or `reason`.
-- The Kairos example reuses a date object when generating labels for the 14-day chart.
+- With `source="emulator"`, each job reuses one isolated worker and its bitmap buffers. Sampling can proceed while the previous frame is being written. The manifest lists a frame only after its write succeeds.
+- On supported systems, jobs with `durationMs >= 1000`, `intervalMs <= 33` and `maxFrames >= 8` can use Windows Graphics Capture. Windows may show a capture border. When no suitable fresh graphics frame is available, the worker can request a new client-area snapshot with `PrintWindow`. Each BMP entry identifies the path used in `backend` (`graphics` or `printWindow`).
+- Short deadlines under load are handled more carefully. A job can finish with its completed frames when the remaining sampling budget expires. A changed owner, a resized or minimized window, or a write failure still stops sampling. The server never switches to desktop capture.
+- Device screenshots remain the default and use JPEG. Local emulator capture uses 32-bit BMP files and stops at 768 MiB or the configured frame limit, whichever comes first.
 
-## Upgrade from v0.2.0
+Try `durationMs=2400`, `intervalMs=16` and `waitSeconds=0` with a visible emulator. Keep the connection open, issue the drag and check `job_status`. Use `1000 × count / elapsedMs` to estimate throughput. A requested interval does not guarantee a frame rate. Rendering, window size and disk speed all affect the result.
 
-1. Download `harmonyos-mcp-0.2.1-windows-x64.zip` and verify its SHA-256 against `SHA256SUMS.txt`. The corresponding source archive is `harmonyos-mcp-0.2.1-source.zip`.
-2. Stop the old server, extract the ZIP to a new directory and keep your own configuration. Point the MCP client to the new executable and retain its `--config` argument.
-3. Verify that `harmonyos-mcp.exe --version` reports 0.2.1 and that `tools/list` returns 47 tools. Use `env_doctor` to check your installation of DevEco Studio and the HarmonyOS SDK.
+## Kairos demo
 
-A multilingual run can outlast the initial response window. For a running job, keep the MCP session open and poll `job_status` until the job reaches a terminal state. `settleSeconds` controls the per-launch delay. `waitSeconds` controls how long a call waits for a result. Use a new output directory for each run.
+[Watch the 4K video](Docs/Demo/kairos-demo.mp4) · [Lightweight GIF](Docs/Demo/kairos-demo.gif) · [Recording details](Docs/Demo/README.md)
 
-Windows x64, DevEco Studio and a compatible HarmonyOS SDK are required. The included examples produce unsigned debug packages for emulators. Physical devices require a signing configuration.
+The demo covers the eight window and mouse tools introduced in v0.2.0. It uses the pre-release capture implementation on a real HarmonyOS emulator. The 4K video runs at 23.97 FPS. A separate 4K GIF is available for presentations.
+
+## Upgrade from v0.2.1
+
+1. Verify `harmonyos-mcp-0.2.2-windows-x64.zip` against `SHA256SUMS.txt`. To build locally, use `harmonyos-mcp-0.2.2-source.zip`.
+2. Stop the previous server. Extract the ZIP to a fresh folder, point your MCP client to the new executable and retain your existing `--config` argument.
+3. Check that `harmonyos-mcp.exe --version` reports 0.2.2, that `tools/list` returns 47 tools and that `env_doctor` detects DevEco Studio and the HarmonyOS SDK.
+
+The server requires 64-bit Windows and a compatible DevEco Studio installation. The included examples build unsigned debug packages for emulators. Physical devices require signing.

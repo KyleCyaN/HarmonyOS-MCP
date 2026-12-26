@@ -219,6 +219,98 @@ private:
     HANDLE handle = INVALID_HANDLE_VALUE;
 };
 
+// One in-flight write. Back pressure is bounded to one extra bitmap and
+// a frame is published in the manifest only after its atomic write succeeds.
+class PendingFrame {
+public:
+    PendingFrame(const Configuration& config, const CaptureFolder& output)
+        : configuration(config), folder(output) {}
+    PendingFrame(const PendingFrame&) = delete;
+    PendingFrame& operator=(const PendingFrame&) = delete;
+    ~PendingFrame() {
+        if (work) {
+            WaitForThreadpoolWorkCallbacks(work, FALSE);
+            CloseThreadpoolWork(work);
+        }
+    }
+
+    bool Start(String& bytes, JsonValue& sample, String& problem) {
+        if (!work) {
+            work = CreateThreadpoolWork(Write, this, nullptr);
+        }
+        if (!work || pending) {
+            problem = "Cannot schedule emulator frame write.";
+            return false;
+        }
+        Swap(content, bytes);
+        metadata = Move(sample);
+        failure.Clear();
+        pending = true;
+        SubmitThreadpoolWork(work);
+        return true;
+    }
+
+    bool Drain(JsonValue& samples, int64_t& bytes, int64_t& lastTick, int64_t start, String& problem) {
+        if (!pending) {
+            return true;
+        }
+        WaitForThreadpoolWorkCallbacks(work, FALSE);
+        pending = false;
+        if (!failure.IsEmpty()) {
+            problem = failure;
+            return false;
+        }
+        lastTick = start + metadata.GetInteger("tMs");
+        bytes += static_cast<int64_t>(content.Length());
+        samples.Push(Move(metadata));
+        return true;
+    }
+
+    bool Active() const { return pending; }
+private:
+    static void CALLBACK Write(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) {
+        auto& self = *static_cast<PendingFrame*>(context);
+        self.folder.Write(self.configuration, self.metadata.GetText("file"), self.content, self.failure);
+    }
+
+    const Configuration& configuration;
+    const CaptureFolder& folder;
+    PTP_WORK work = nullptr;
+    bool pending = false;
+    String content;
+    JsonValue metadata;
+    String failure;
+};
+
+// Keep sub-tick waits local to this job. Never change global timer resolution.
+class SampleTimer {
+public:
+    explicit SampleTimer(bool precise) {
+        if (precise) {
+            timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_MODIFY_STATE | SYNCHRONIZE);
+        }
+    }
+    SampleTimer(const SampleTimer&) = delete;
+    SampleTimer& operator=(const SampleTimer&) = delete;
+    ~SampleTimer() {
+        if (timer) {
+            CloseHandle(timer);
+        }
+    }
+    bool Wait(const Event& stop, uint32_t delay) {
+        LARGE_INTEGER due = {};
+        due.QuadPart = -10000LL * delay;
+        if (!timer || !SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+            return PauseFor(&stop, delay);
+        }
+        HANDLE events[] = {stop.Handle(), timer};
+        return WaitForMultipleObjects(2, events, FALSE, delay + 100) == WAIT_OBJECT_0 + 1;
+    }
+private:
+    HANDLE timer = nullptr;
+};
+
 class SampleJob final : public JobTask {
 public:
     SampleJob(Kind operation, const Configuration& config, const String& device, const JsonValue& parameters, CaptureWriter output,
@@ -235,8 +327,12 @@ public:
         String problem;
         const bool frames = kind == Kind::Capture;
         const bool local = frames && args.GetText("source") == String("emulator");
+        const int64_t duration = args.GetInteger("durationMs", 2000);
+        const int64_t period = args.GetInteger("intervalMs", 16);
+        const int64_t limit = frames ? args.GetInteger("maxFrames", 180) : 500;
         if (frames) {
-            if (local && !emulator.Open(configuration.EmulatorPath(), serial, problem)) {
+            const bool accelerate = duration >= 1000 && period <= 33 && limit >= 8;
+            if (local && !emulator.Open(configuration.EmulatorPath(), serial, problem, accelerate)) {
                 return Fail(result, problem);
             }
             if (!folder.Create(configuration, args.GetText("saveTo"), problem)) {
@@ -245,9 +341,6 @@ public:
             result.SetText("folder", folder.path);
             result.SetText("source", local ? String("emulator") : String("device"));
         }
-        const int64_t duration = args.GetInteger("durationMs", 2000);
-        const int64_t period = args.GetInteger("intervalMs", 16);
-        const int64_t limit = frames ? args.GetInteger("maxFrames", 180) : 500;
         const int64_t start = Now();
         const uint64_t queryDeadline = GetTickCount64() + static_cast<uint64_t>(duration);
         result.SetInteger("startTickMs", start);
@@ -258,20 +351,32 @@ public:
         int64_t lastTick = start;
         String reason("duration");
         bool budgetUsed = false;
+        ImageResult image;
+        PendingFrame pending(configuration, folder);
+        SampleTimer timer(local);
         progress.Report(String("sampling"));
         while (!stop.IsSignaled() && Now() < start + duration) {
-            if (count == limit) {
+            if (count + (pending.Active() ? 1 : 0) == limit) {
                 reason = String("sampleLimit");
                 break;
             }
             if (deadline > Now()) {
                 const int64_t delay = deadline - Now();
-                if (delay > 0 && !PauseFor(&stop, static_cast<uint32_t>(delay))) {
+                if (delay > 0 && !timer.Wait(stop, static_cast<uint32_t>(delay))) {
+                    if (!stop.IsSignaled()) {
+                        problem = "Failed to wait for the next sample.";
+                    }
                     break;
                 }
             }
             const int64_t tick = Now();
             if (tick >= start + duration) {
+                break;
+            }
+            // Do not start another worker request that cannot reasonably
+            // finish in the remaining sliver of the window. A forced child
+            // teardown at every normal deadline costs more than a full frame.
+            if (local && pending.Active() && start + duration - tick < 12) {
                 break;
             }
             if (local && !identity.Verify(problem)) {
@@ -280,7 +385,6 @@ public:
             JsonValue sample = JsonValue::NewObject();
             sample.SetInteger("tMs", tick - start);
             if (frames) {
-                ImageResult image;
                 if (local) {
                     const bool captured = emulator.Grab(image.bytes, problem, stop, queryDeadline, budgetUsed);
                     if ((captured || budgetUsed) && !identity.Verify(problem)) {
@@ -290,9 +394,11 @@ public:
                     if (!captured) {
                         break;
                     }
+                    sample.SetText("backend", emulator.UsedGraphics() ? "graphics" : "printWindow");
                     image.width = static_cast<uint32_t>(emulator.Width());
                     image.height = static_cast<uint32_t>(emulator.Height());
                 } else {
+                    image = ImageResult();
                     CaptureChoice choice;
                     choice.image.longestSide = static_cast<uint32_t>(args.GetInteger("longestSide", 960));
                     if (!inspector.Capture(choice, image, problem, static_cast<uint32_t>(start + duration - tick), &budgetUsed)) {
@@ -300,18 +406,37 @@ public:
                     }
                 }
                 sample.SetInteger("captureMs", Now() - tick);
+                if (pending.Active()) {
+                    if (!pending.Drain(samples, bytes, lastTick, start, problem)) {
+                        break;
+                    }
+                    ++count;
+                }
                 if (bytes + static_cast<int64_t>(image.bytes.Length()) > 768LL * 1024 * 1024) {
                     reason = String("byteLimit");
                     break;
                 }
                 const String name = String::Format("frame-%04lld.%s", static_cast<long long>(count), local ? "bmp" : "jpg");
-                if (stop.IsSignaled() || !folder.Write(configuration, name, image.bytes, problem)) {
-                    break;
-                }
-                bytes += static_cast<int64_t>(image.bytes.Length());
                 sample.SetText("file", name);
                 sample.SetInteger("width", image.width);
                 sample.SetInteger("height", image.height);
+                if (stop.IsSignaled()) {
+                    break;
+                }
+                if (local) {
+                    if (!pending.Start(image.bytes, sample, problem)) {
+                        break;
+                    }
+                    deadline = tick + period;
+                    if (deadline >= start + duration) {
+                        break;
+                    }
+                    continue;
+                }
+                if (!folder.Write(configuration, name, image.bytes, problem)) {
+                    break;
+                }
+                bytes += static_cast<int64_t>(image.bytes.Length());
             } else {
                 Array<WindowEntry> windows;
                 bool countMatches = false;
@@ -339,6 +464,13 @@ public:
             deadline = tick + period;
             if (deadline >= start + duration) {
                 break;
+            }
+        }
+        if (pending.Active()) {
+            if (pending.Drain(samples, bytes, lastTick, start, problem)) {
+                ++count;
+            } else {
+                budgetUsed = false;
             }
         }
         // A relative wait can expire a tick before the wall-clock deadline.

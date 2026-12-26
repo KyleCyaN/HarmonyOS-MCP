@@ -197,6 +197,56 @@ TEST_CASE(WindowWaitRestartsStreakForReusedWindowId) {
     CHECK_INTEGER(MatchingCalls(fake, "hidumper"), 3);
 }
 
+// Message-only window on another thread: no emulator, desktop or user input
+// required. A same-thread SendMessageTimeout would ignore the timeout.
+struct ProbeWindow {
+    Event ready;
+    Event stop;
+    HWND handle = nullptr;
+};
+
+LRESULT CALLBACK SlowFrameResponse(HWND window, UINT message, WPARAM word, LPARAM parameter) {
+    if (message == WM_NULL) {
+        Sleep(400);
+        return 0;
+    }
+    return DefWindowProcW(window, message, word, parameter);
+}
+
+void RunProbeWindow(void* context) {
+    auto& probe = *static_cast<ProbeWindow*>(context);
+    WNDCLASSW type = {};
+    type.lpfnWndProc = SlowFrameResponse;
+    type.hInstance = GetModuleHandleW(nullptr);
+    type.lpszClassName = L"HarmonyMcpCaptureProbe";
+    if (!RegisterClassW(&type)) {
+        probe.ready.Signal();
+        return;
+    }
+    probe.handle = CreateWindowExW(0, type.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                   nullptr, type.hInstance, nullptr);
+    probe.ready.Signal();
+    if (probe.handle) {
+        HANDLE done = probe.stop.Handle();
+        while (MsgWaitForMultipleObjects(1, &done, FALSE, 5000, QS_SENDMESSAGE) == WAIT_OBJECT_0 + 1) {
+            MSG message = {};
+            PeekMessageW(&message, nullptr, 0, 0, PM_NOREMOVE);
+        }
+        DestroyWindow(probe.handle);
+    }
+    UnregisterClassW(type.lpszClassName, type.hInstance);
+}
+
+TEST_CASE(EmulatorFrameAcceptsDelayedWindowResponse) {
+    ProbeWindow probe;
+    Thread thread;
+    REQUIRE(thread.Start(RunProbeWindow, &probe));
+    const bool ready = probe.ready.Wait(5000);
+    CHECK(ready && probe.handle && FrameWait::WaitForResponse(probe.handle));
+    probe.stop.Signal();
+    thread.Join();
+}
+
 TEST_CASE(EmulatorFrameTimeoutSeparatesTailFromStall) {
     const FrameWait tail(31);
     CHECK_INTEGER(tail.milliseconds, 31);

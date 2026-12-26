@@ -17,8 +17,8 @@ int wmain(int argumentCount, wchar_t** argumentValues) {
         arguments.Push(WideToUtf8(argumentValues[i], wcslen(argumentValues[i])));
     }
 
-    if (arguments.Count() == 5 && arguments[0] == "--internal-capture-frame") {
-        return EmulatorCapture::WriteFrame(arguments[1], arguments[2], arguments[3], arguments[4]);
+    if (!arguments.IsEmpty() && arguments[0] == "--internal-capture-worker") {
+        return EmulatorCapture::RunWorker(arguments);
     }
     ApplicationOptions options;
     String problem;

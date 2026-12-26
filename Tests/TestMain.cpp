@@ -1,5 +1,7 @@
 #include "TestFramework.h"
 
+#include "Core/SystemLock.h"
+
 #include <stdio.h>
 #include <string.h>
 #include <windows.h>
@@ -95,6 +97,13 @@ int RunAllTests(const char* nameFilter) {
 
 int main(int argumentCount, char** argumentValues) {
     SetConsoleOutputCP(CP_UTF8);
+    // The fake devices and emulators use the same named locks across builds.
+    // Keep independent test executables from reserving one another's fixtures.
+    HarmonyMcp::SystemLock suiteLock(HarmonyMcp::String("HarmonyMcp.UnitTests"));
+    if (suiteLock.Lock(300000, nullptr) != HarmonyMcp::LockOutcome::Locked) {
+        fprintf(stderr, "Cannot reserve the shared test devices for this run.\n");
+        return 1;
+    }
     const char* nameFilter = nullptr;
     if (argumentCount > 1) {
         nameFilter = argumentValues[1];
