@@ -186,6 +186,33 @@ TEST_CASE(UiTreeControls) {
     CHECK_INTEGER(limitControls->Count(), 1);
 }
 
+TEST_CASE(UiTreeRetriesOnlyEmptyFirstLayout) {
+    FakeDeveco fake("UiTreeRetriesOnlyEmptyFirstLayout");
+    REQUIRE(fake.IsReady());
+    JsonValue rules = JsonValue::NewArray();
+    rules.Push(MakeDeviceRule());
+    JsonValue empty = MakeRule("uitest dumpLayout", TreeOutput(emptyTree));
+    empty.SetInteger("uses", 1);
+    rules.Push(Move(empty));
+    rules.Push(MakeRule("uitest dumpLayout", TreeOutput(sampleTree)));
+    fake.SetHdcRules(rules.Serialize().Data());
+    const ToolResult result = CallTool(CreateUiTreeTool(), "{}", &fake.Settings(), nullptr);
+    REQUIRE(!result.IsError());
+    CHECK_INTEGER(DataOf(result).GetInteger("controlCount"), 2);
+    CHECK_INTEGER(CountTreeCalls(fake), 2);
+}
+
+TEST_CASE(UiTreeDoesNotRetryBrokenExport) {
+    FakeDeveco fake("UiTreeDoesNotRetryBrokenExport");
+    REQUIRE(fake.IsReady());
+    JsonValue rules = JsonValue::NewArray();
+    rules.Push(MakeDeviceRule());
+    rules.Push(MakeRule("uitest dumpLayout", TreeOutput("broken")));
+    fake.SetHdcRules(rules.Serialize().Data());
+    CHECK(CallTool(CreateUiTreeTool(), "{}", &fake.Settings(), nullptr).IsError());
+    CHECK_INTEGER(CountTreeCalls(fake), 1);
+}
+
 TEST_CASE(UiTreeEmpty) {
     FakeDeveco fake("UiTreeEmpty");
     REQUIRE(fake.IsReady());
@@ -201,6 +228,8 @@ TEST_CASE(UiTreeEmpty) {
     const ToolResult plainResult = CallTool(CreateUiTreeTool(), "{}", &fake.Settings(), nullptr);
     CHECK(plainResult.IsError());
     CHECK(TextOf(plainResult).StartsWith(String("The device shows no controls.")));
+    CHECK(TextOf(plainResult).Contains("first-launch dialog"));
+    CHECK_INTEGER(CountTreeCalls(fake), 6);
 
     const ToolResult waitResult = CallTool(
         CreateUiWaitTool(), "{\"id\":\"add\",\"app\":\"com.example.demo\",\"timeoutSeconds\":1}", &fake.Settings(), nullptr);

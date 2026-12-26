@@ -311,7 +311,8 @@ String DescribeEmptyTree(const String& bundleName, int64_t windowId) {
     if (!bundleName.IsEmpty() || windowId != 0) {
         return String("This window is not on the screen or is covered by a dialog. Use view=windows to see the windows, or call ui_tree without app and windowId.");
     }
-    return String("The device shows no controls. Its screen may be off.");
+    return String("The device shows no controls. The UI may still be starting or the screen may be locked. "
+                  "Check window_list and ui_screenshot for a first-launch dialog before retrying.");
 }
 
 String DescribeNode(const UiNode& node) {
@@ -750,10 +751,16 @@ bool SnapshotMatchesDisplay(const String& status, int64_t expected) {
     return suffix.Substring(0, end).ParseInteger(actual) && actual == expected;
 }
 
-bool ReadCaptureWindow(const UiInspector& inspector, const CaptureChoice& choice, WindowEntry& selected, String& problem) {
+}  // namespace
+
+bool UiInspector::ReadCaptureWindow(const CaptureChoice& choice, WindowEntry& selected, String& problem,
+                                    uint64_t deadline, bool* missing) const {
+    if (missing) {
+        *missing = false;
+    }
     Array<WindowEntry> windows;
     bool countMatches = false;
-    if (!inspector.ReadWindowsWithin(windows, problem, 0, true, &countMatches)) {
+    if (!ReadWindowsWithin(windows, problem, deadline, true, &countMatches)) {
         return false;
     }
     const WindowEntry* target = nullptr;
@@ -775,6 +782,9 @@ bool ReadCaptureWindow(const UiInspector& inspector, const CaptureChoice& choice
         }
     }
     if (!target) {
+        if (missing) {
+            *missing = countMatches;
+        }
         problem = choice.windowId > 0
             ? String("The window ") + String::FromInteger(choice.windowId) + String(" does not exist.")
             : String("The app ") + choice.bundleName + String(" has no window on the screen.");
@@ -814,8 +824,6 @@ bool ReadCaptureWindow(const UiInspector& inspector, const CaptureChoice& choice
     return true;
 }
 
-}  // namespace
-
 bool UiInspector::Capture(const CaptureChoice& choice, ImageResult& result, String& problem, uint32_t snapshotTimeoutMs, bool* captureTimedOut) const {
     if (captureTimedOut) {
         *captureTimedOut = false;
@@ -826,7 +834,7 @@ bool UiInspector::Capture(const CaptureChoice& choice, ImageResult& result, Stri
     WindowEntry selected;
     const bool byWindow = choice.windowId > 0 || !choice.bundleName.IsEmpty();
     if (byWindow) {
-        if (!ReadCaptureWindow(*this, choice, selected, problem)) {
+        if (!ReadCaptureWindow(choice, selected, problem)) {
             return false;
         }
         area = selected.area;
@@ -867,7 +875,7 @@ bool UiInspector::Capture(const CaptureChoice& choice, ImageResult& result, Stri
     }
     if (byWindow) {
         WindowEntry current;
-        if (!ReadCaptureWindow(*this, choice, current, problem)) {
+        if (!ReadCaptureWindow(choice, current, problem)) {
             return false;
         }
         if (current.windowId != selected.windowId || current.processId != selected.processId ||

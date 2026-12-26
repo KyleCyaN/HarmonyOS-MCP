@@ -28,9 +28,11 @@ export struct StatsView {
     const list: DayValue[] = lastDays(this.store.records, this.now, this.range);
     if (this.range === 14) {
       const result: DayValue[] = [];
+      const date: Date = new Date(0);
       list.forEach((day: DayValue) => {
+        date.setTime(day.dayStart);
         const item: DayValue = {
-          label: new Date(day.dayStart).getDate().toString(),
+          label: date.getDate().toString(),
           dayStart: day.dayStart,
           value: day.value
         };

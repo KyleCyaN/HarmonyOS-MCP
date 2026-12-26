@@ -1,5 +1,7 @@
 #include "TestFramework.h"
 
+#include "Core/FileSystem.h"
+#include "Core/Path.h"
 #include "FakeDeveco.h"
 #include "ToolTestSupport.h"
 #include "Tools/EmulatorManageTools.h"
@@ -203,6 +205,73 @@ TEST_CASE(EmulatorImageInstallReservesStoreAcrossVersionAliases) {
     REQUIRE(jobs.Snapshot(DataOf(first).GetText("jobId"), finalSnapshot, 10000));
     CHECK(finalSnapshot.state == JobState::Succeeded);
     CHECK_INTEGER(fake.EmulatorCalls().Count(), 2);
+}
+
+namespace {
+
+void CheckImageFailure(const char* name, const char* diagnostic, const char* expected, bool hasFile, bool recover) {
+    FakeDeveco fake(name);
+    REQUIRE(fake.IsReady());
+    JobManager jobs;
+    JsonValue rules = JsonValue::NewArray();
+    JsonValue failure = JsonValue::NewObject();
+    failure.SetText("match", "-install");
+    failure.SetText("errorOutput", diagnostic);
+    if (recover) {
+        failure.SetInteger("uses", 2);
+        failure.SetInteger("exitCode", 1);
+    }
+    rules.Push(Move(failure));
+    AddRule(rules, "-install", "", 0);
+    AddRule(rules, "-imageList", oneImage, 0);
+    fake.SetEmulatorRules(rules.Serialize().Data());
+    const String store = JoinPath(fake.Settings().emulatorImageRoot, "system-image");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(JoinPath(store, "version\\target"), error));
+    if (hasFile) {
+        REQUIRE(WriteWholeFile(JoinPath(store, "version\\target\\system.img"), "existing", error));
+    }
+    const ToolResult reply = CallTool(CreateEmulatorImageInstallTool(),
+        R"({"deviceType":"2in1","osVersion":"7.0.0.130","confirm":true,"waitSeconds":20})",
+        &fake.Settings(), &jobs);
+    const JsonValue data = DataOf(reply);
+    const JsonValue* result = data.Find("result");
+    REQUIRE(result != nullptr);
+    if (recover) {
+        REQUIRE(!reply.IsError());
+        CHECK(result->GetBoolean("downloaded"));
+        CHECK_TEXT(result->GetText("retryReason").Data(), expected);
+        CHECK_INTEGER(result->GetInteger("attempts"), 3);
+        CHECK_INTEGER(fake.EmulatorCalls().Count(), 4);
+    } else {
+        CHECK(reply.IsError());
+        CHECK_TEXT(result->GetText("reason").Data(), expected);
+        CHECK(!result->GetBoolean("downloaded"));
+        CHECK_INTEGER(fake.EmulatorCalls().Count(), !hasFile && String(expected) == "tlsTransferInterrupted" ? 3 : 1);
+    }
+}
+
+}  // namespace
+
+TEST_CASE(ImageTransferRecoversInEmptyStore) {
+    CheckImageFailure("TransferRecovers", "Download failed: SSL routines::decryption failed or bad record mac\n"
+        "Failed to open zip file: example.zip", "tlsTransferInterrupted", false, true);
+}
+
+TEST_CASE(ImageTransferPreservesPrimaryFailure) {
+    CheckImageFailure("TransferFails", "SSL routines::bad record mac\ncan not unzip file", "tlsTransferInterrupted", false, false);
+}
+
+TEST_CASE(ImageTransferNeverReplaysForceOverImage) {
+    CheckImageFailure("TransferExisting", "SSL routines::bad record mac", "tlsTransferInterrupted", true, false);
+}
+
+TEST_CASE(ImageTransferNeverRetriesCertificateErrors) {
+    CheckImageFailure("TransferCertificate", "certificate verify failed\nbad record mac", "certificateVerificationFailed", false, false);
+}
+
+TEST_CASE(ImageTransferSeparatesExtractionErrors) {
+    CheckImageFailure("TransferArchive", "Failed to open zip file: file.zip", "imageExtractionFailed", false, false);
 }
 
 TEST_CASE(EmulatorImageInstallTool) {

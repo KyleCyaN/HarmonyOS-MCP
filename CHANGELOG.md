@@ -2,6 +2,13 @@
 
 [中文更新日志](CHANGELOG.zh-CN.md) · [Upgrade instructions](RELEASE_NOTES.md)
 
+## v0.2.1
+
+- Check that application windows are stable before multilingual capture. Wait 8 seconds by default and allow one verified relaunch per language.
+- Retry empty UI exports twice at most and improve first-launch guidance.
+- Distinguish image download and extraction failures. Retry selected transfer interruptions up to twice in a fresh image store.
+- Reuse a date object in the Kairos 14-day statistics view.
+
 ## v0.2.0
 
 ### Added

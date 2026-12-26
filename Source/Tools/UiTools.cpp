@@ -178,6 +178,24 @@ public:
         if (!inspector.ReadTree(app, windowId, nodes, problem)) {
             return ToolResult::Failure(problem);
         }
+        // A successful export can contain only the unnamed root during first layout.
+        // Keep retries local to ui_tree. Actions and disappearance checks have their own rules.
+        if (nodes.IsEmpty()) {
+            const uint64_t deadline = GetTickCount64() + 4500;
+            for (int attempt = 0; attempt < 2 && nodes.IsEmpty(); ++attempt) {
+                if (!PauseFor(context.cancellation, 300)) {
+                    return ToolResult::Failure("The operation was cancelled.");
+                }
+                const uint64_t now = GetTickCount64();
+                if (now >= deadline) {
+                    break;
+                }
+                bool busy = false;
+                if (!inspector.ReadTreeWithin(app, windowId, static_cast<uint32_t>(deadline - now), nodes, problem, busy, deadline)) {
+                    return ToolResult::Failure(problem);
+                }
+            }
+        }
         return ReadTreeAnswer(serial, app, windowId, all, limit, nodes);
     }
 

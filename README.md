@@ -1,6 +1,6 @@
 # HarmonyOS-MCP
 
-[中文说明](README.zh-CN.md) · [v0.2.0 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+[中文说明](README.zh-CN.md) · [v0.2.1 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
 [![HarmonyOS-MCP builds, operates and tests the app Kairos](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
@@ -986,7 +986,7 @@ If you omit `projectRoots`, the server uses `HARMONY_MCP_PROJECT_ROOTS`. If that
 
 ## Tools
 
-The 0.2.0 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
+The 0.2.1 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
 
 | Area | Tools |
 |---|---|
@@ -1014,6 +1014,9 @@ Builds, application installation, emulator management and file transfers can ret
 - When pulling with `device_file`, an existing local directory is a container. Pulling `/data/local/tmp/media` into an existing `D:\demo\downloads` creates `D:\demo\downloads\media`. Reuse the parent directory on retry. Passing the new `media` directory as the destination would instead target `media\media`. Even with `overwrite=true`, existing destination directories cannot be replaced or merged.
 - Omit optional scope parameters such as the bundle name and control ID when unused. Empty strings are invalid. Both `app_run` and device tests use the effective bundle name for the selected product.
 - MCP requests use UTF-8. A request may contain up to 65,536 JSON values and each object may contain up to 512 members. A JSON-encoded request ID can be at most 4,096 bytes long. Keep reading responses after closing the input stream. The server allows 15 seconds for draining and cleanup.
+
+- For multilingual screenshots, `settleSeconds` defaults to 8 seconds per launch. The server checks for a stable window and may relaunch once per language if the app exited. Use `job_status` for a running job.
+- A confirmed image install can retry an interrupted transfer up to twice in an explicitly configured, empty store. It skips automatic retries when files remain. Check `attempts` and `retryReason`.
 
 ### Windows, frames and mouse input
 

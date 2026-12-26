@@ -242,6 +242,7 @@ EmulatorOutcome EmulatorClient::Run(const Array<String>& arguments, uint32_t tim
         outcome.problem = "The emulator output was truncated. Its result cannot be verified.";
         return outcome;
     }
+    outcome.completed = true;
     String errorText = result.errorOutput.Trim();
     if (installing && result.exitCode == 0 && !errorText.IsEmpty()) {
         // A network-adapter probe can warn even when the download succeeded.

@@ -200,6 +200,87 @@ TEST_CASE(LanguageScreenshotsOnlyRestoreAfterStartedSwitch) {
     CheckInterruptedScreenshots("CancelAfterSwitch", "-osLanguage ar", true);
 }
 
+namespace {
+
+void CheckWindowRecovery(const char* name, bool exited, bool staysMissing, bool covered) {
+    FakeDeveco fake(name);
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    JsonValue rules = JsonValue::NewArray();
+    AddRule(rules, "param get persist.global.locale", "en-Latn-US\n", 1);
+    AddRule(rules, "param get persist.global.locale", "ar\n", covered ? 1 : (exited && !staysMissing ? 3 : 2));
+    AddRule(rules, "param get persist.global.locale", "en-Latn-US\n");
+    AddRule(rules, "sleep 1; pidof", "77");
+    if (exited) {
+        JsonValue gone = JsonValue::NewObject();
+        gone.SetText("match", "pidof");
+        gone.SetInteger("shellExitCode", 1);
+        rules.Push(Move(gone));
+    }
+    if (covered) {
+        AddRule(rules, "hidumper",
+            "demo0 0 77 62 1 102 0 110 0 [ 10 5 20 10 ] [ 0 0 ]\n"
+            "dialog 0 78 63 1 102 0 120 0 [ 10 5 20 10 ] [ 0 0 ]\n"
+            "Total window num: 2\nharmonyMcpProcesses\n77 com.example.demo\n78 com.example.other\n");
+    } else {
+        AddRule(rules, "hidumper",
+            "other 0 78 63 1 102 0 120 0 [ 10 5 20 10 ] [ 0 0 ]\n"
+            "Total window num: 1\nharmonyMcpProcesses\n78 com.example.other\n", staysMissing ? 0 : 2);
+    }
+    const JsonValue defaults = HdcRules("com.example.demo");
+    for (size_t i = 0; i < defaults.Count(); ++i) {
+        rules.Push(defaults.ItemAt(i));
+    }
+    fake.SetHdcRules(rules.Serialize().Data());
+    fake.SetEmulatorRules(LanguageEmulatorRules().Serialize().Data());
+    JsonValue args = ArgumentsWithLanguages("com.example.demo", fake.Settings().projectRoots[0].Data());
+    JsonValue languages = JsonValue::NewArray();
+    languages.Push(JsonValue::FromText("ar"));
+    args.Set("languages", Move(languages));
+    args.SetInteger("settleSeconds", 1);
+    JobManager jobs;
+    const ToolResult reply = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    const JsonValue data = DataOf(reply);
+    const JsonValue* result = data.Find("result");
+    REQUIRE(result != nullptr);
+    const JsonValue calls = fake.HdcCalls();
+    size_t launches = 0;
+    for (size_t i = 0; i < calls.Count(); ++i) {
+        if (CallLine(calls, i).Contains("aa start")) {
+            ++launches;
+        }
+    }
+    CHECK_INTEGER(launches, exited ? 2 : 1);
+    CHECK(result->GetBoolean("languageRestored"));
+    if (covered || staysMissing) {
+        CHECK(reply.IsError());
+        CHECK(result->GetText("problem").Contains(covered ? "cover" : "exited again"));
+        CHECK(!HasCallContaining(calls, "snapshot_display"));
+    } else {
+        REQUIRE(!reply.IsError());
+        REQUIRE(result->Find("pictures") != nullptr);
+        CHECK(result->Find("pictures")->ItemAt(0).GetBoolean("relaunched") == exited);
+    }
+}
+
+}  // namespace
+
+TEST_CASE(LanguageScreenshotsWaitForLateWindow) {
+    CheckWindowRecovery("WaitForLateWindow", false, false, false);
+}
+
+TEST_CASE(LanguageScreenshotsRelaunchOnceAfterExit) {
+    CheckWindowRecovery("RelaunchAfterExit", true, false, false);
+}
+
+TEST_CASE(LanguageScreenshotsBoundRelaunchAndRestore) {
+    CheckWindowRecovery("BoundRelaunch", true, true, false);
+}
+
+TEST_CASE(LanguageScreenshotsNeverRelaunchCoveredWindow) {
+    CheckWindowRecovery("NoRelaunchCovered", false, false, true);
+}
+
 TEST_CASE(LanguageScreenshotsRestoreAfterFailedStopWithRunningApp) {
     FakeDeveco fake("LanguageScreenshotsRestoreAfterFailedStopWithRunningApp");
     REQUIRE(fake.IsReady());

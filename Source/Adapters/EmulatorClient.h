@@ -11,6 +11,7 @@ namespace HarmonyMcp {
 
 struct EmulatorOutcome {
     bool succeeded = false;
+    bool completed = false;            // normal process completion with untruncated diagnostics
     bool started = false;              // the command could have affected the emulator, even on cancellation
     String output;
     String problem;                     // text for the user, empty on success

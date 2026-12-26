@@ -33,7 +33,7 @@ const char* const inputSchemaText =
     "\"saveTo\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Directory for the pictures inside a project root; it is created when missing.\"},"
     "\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace existing pictures. Default false.\"},"
     "\"longestSide\":{\"type\":\"integer\",\"minimum\":200,\"maximum\":4000,\"description\":\"Default 1200.\"},"
-    "\"settleSeconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20,\"description\":\"Wait after the start of the app. Default 3.\"},"
+    "\"settleSeconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20,\"description\":\"Minimum wait after launch before checking window stability. Default 8.\"},"
     "\"waitSeconds\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":50,\"description\":\"Default 50.\"},"
     "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Default: the device of the emulator.\"}"
     "},\"required\":[\"emulator\",\"app\",\"languages\",\"saveTo\"],\"additionalProperties\":false}";
@@ -60,6 +60,7 @@ constexpr int64_t languageWaitAttempts = 20;
 constexpr int64_t languageWaitMilliseconds = 500;
 constexpr int64_t languageReadAttempts = 5;
 constexpr int64_t restartPauseMilliseconds = 1000;
+constexpr int64_t defaultSettleSeconds = 8;
 constexpr uint32_t parameterTimeoutMilliseconds = 10000;
 constexpr size_t inlineBytesLimit = 16 * 1024 * 1024;
 constexpr size_t inlinePictureLimit = 4;
@@ -188,7 +189,7 @@ struct LanguageSettings {
     String directory;
     Array<String> languages;
     int64_t longestSide = 1200;
-    int64_t settleSeconds = 3;
+    int64_t settleSeconds = defaultSettleSeconds;
     bool overwrite = false;
 };
 
@@ -310,24 +311,16 @@ public:
             LaunchRequest request;
             request.bundleName = languageSettings.bundleName;
             request.abilityName = details.mainAbility;
-            LaunchReport report;
-            if (!OwnsDevice()) {
-                problem = "The emulator or its device changed before launching the app.";
-                break;
-            }
-            if (!apps.Launch(request, report, problem)) {
-                problem = languageName + String(": ") + problem;
-                break;
-            }
-            if (!PauseFor(&cancellation, static_cast<uint32_t>(languageSettings.settleSeconds * 1000))) {
-                cancelled = true;
-                break;
-            }
-
             CaptureChoice choice;
             choice.bundleName = languageSettings.bundleName;
             choice.image.longestSide = static_cast<uint32_t>(languageSettings.longestSide);
             choice.image.quality = 85;
+            bool relaunched = false;
+            if (!LaunchAndWait(apps, request, inspector, choice, client, *language, allowFallback, cancellation, relaunched, problem)) {
+                cancelled = cancellation.IsSignaled();
+                problem = languageName + ": " + problem;
+                break;
+            }
             ImageResult image;
             if (!OwnsDevice()) {
                 problem = "The emulator or its device changed before capturing the picture.";
@@ -361,6 +354,9 @@ public:
 
             JsonValue item = JsonValue::NewObject();
             item.SetText(String("language"), languageName);
+            if (relaunched) {
+                item.SetBoolean("relaunched", true);
+            }
             item.SetText(String("file"), filePath);
             item.SetInteger(String("width"), static_cast<int64_t>(image.width));
             item.SetInteger(String("height"), static_cast<int64_t>(image.height));
@@ -434,6 +430,70 @@ public:
     }
 
 private:
+    bool LaunchAndWait(const AppClient& apps, const LaunchRequest& request, const UiInspector& inspector,
+                       const CaptureChoice& choice, const HdcClient& client, const LanguageEntry& language,
+                       bool& allowFallback, const Event& cancellation, bool& relaunched, String& problem) const {
+        for (;;) {
+            if (cancellation.IsSignaled() || !OwnsDevice()) {
+                problem = "The emulator or its device changed before launching the app.";
+                return false;
+            }
+            LaunchReport report;
+            if (!apps.Launch(request, report, problem) ||
+                !PauseFor(&cancellation, static_cast<uint32_t>(languageSettings.settleSeconds * 1000))) {
+                return false;
+            }
+            const uint64_t deadline = GetTickCount64() + 5000;
+            WindowEntry previous;
+            bool absent = false;
+            for (;;) {
+                if (cancellation.IsSignaled() || !OwnsDevice()) {
+                    problem = "The emulator or its device changed while waiting for the app.";
+                    return false;
+                }
+                WindowEntry window;
+                bool missing = false;
+                if (inspector.ReadCaptureWindow(choice, window, problem, deadline, &missing)) {
+                    if (previous.windowId == window.windowId && previous.processId == window.processId &&
+                        previous.displayId == window.displayId && previous.area.left == window.area.left &&
+                        previous.area.top == window.area.top && previous.area.right == window.area.right &&
+                        previous.area.bottom == window.area.bottom) {
+                        return true;
+                    }
+                    previous = window;
+                } else if (!missing) {
+                    return false;
+                } else {
+                    previous = WindowEntry();
+                    if (absent) {
+                        Array<int64_t> running;
+                        if (!apps.FindProcesses(request.bundleName, running, problem)) {
+                            return false;
+                        }
+                        if (running.IsEmpty()) {
+                            if (relaunched) {
+                                problem = "The app exited again before its window became ready.";
+                                return false;
+                            }
+                            if (!WaitForLanguage(client, language, allowFallback, &cancellation)) {
+                                problem = "Cannot confirm the language before relaunch.";
+                                return false;
+                            }
+                            relaunched = true;
+                            break;
+                        }
+                    }
+                }
+                absent = missing;
+                const uint32_t pause = Remaining(deadline, 250);
+                if (!pause || !PauseFor(&cancellation, pause)) {
+                    problem = "The app window did not become visible and stable in time.";
+                    return false;
+                }
+            }
+        }
+    }
+
     bool WaitForLanguage(const HdcClient& client, const LanguageEntry& language, bool& allowFallback,
                          const Event* cancellation, const String& exact = String(), uint64_t deadline = 0) const {
         for (int64_t attempt = 0; attempt < languageWaitAttempts; ++attempt) {
@@ -566,7 +626,7 @@ public:
         settings.languages = languages;
         settings.longestSide = arguments.GetInteger(String("longestSide"), 1200);
         settings.overwrite = arguments.GetBoolean("overwrite", false);
-        settings.settleSeconds = arguments.GetInteger(String("settleSeconds"), 3);
+        settings.settleSeconds = arguments.GetInteger(String("settleSeconds"), defaultSettleSeconds);
 
         const int64_t waitSeconds = arguments.GetInteger(String("waitSeconds"), 50);
         InlinePictures inlinePictures;

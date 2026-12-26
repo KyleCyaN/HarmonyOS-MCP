@@ -1,45 +1,22 @@
-# HarmonyOS-MCP v0.2.0 发行说明
+# HarmonyOS-MCP v0.2.1 发行说明
 
 [English release notes](RELEASE_NOTES.md) · [更新日志](CHANGELOG.zh-CN.md) · [使用说明](README.zh-CN.md)
 
-本版将 MCP 工具从 v0.1.0 的 39 个扩展到 **47 个**。新增的 8 个工具可以在鸿蒙电脑模拟器上跟踪窗口、采集画面并操作鼠标。
+本次维护更新保留全部 47 个 MCP 工具，改进应用首次启动时的控件读取、多语言截图和模拟器镜像下载诊断。
 
-## 新功能
+## 本次修复
 
-| 使用场景 | 工具 |
-| --- | --- |
-| 查找窗口，等待获得焦点或位置稳定 | `window_list`、`window_wait` |
-| 比较窗口移动轨迹和采集到的画面 | `window_trace`、`frame_capture` |
-| 一次完成连续拖拽 | `mouse_drag` |
-| 分别控制鼠标按键与移动 | `mouse_down`、`mouse_move`、`mouse_up` |
+- `i18n_screenshots` 每次启动应用后的默认等待时间从 3 秒调整为 8 秒。截图前会检查目标窗口是否稳定。若确认窗口缺失且应用进程已退出，每种语言最多重新启动一次原应用入口。恢复后成功保存的图片记录会包含 `relaunched: true`。窗口归属、遮挡检查和语言恢复继续生效。
+- `ui_tree` 在首次导出成功但没有控件时最多重读两次。导出数据损坏仍会报错。若应用被系统提示遮挡，请先读取未限定应用的控件树并核对提示所属应用。
+- `emulator_image_install` 分别报告传输、证书和解压错误。用户确认下载后，若明确指定的全新镜像目录没有残留文件，特定传输中断可自动重试两次。证书校验失败、地区限制或目录已有文件时不会自动重试。通过 `attempts` 查看次数，有重试或失败原因时可查看 `retryReason`、`reason`。
+- Kairos 示例在生成 14 天统计图标签时复用日期对象，避免每轮循环都分配新对象。
 
-验证应用窗口能否拖动时，可先用 `window_list` 取得窗口位置，启动轨迹采样，用 `mouse_drag` 拖动标题栏，再用 `window_wait` 确认窗口坐标。如果工具返回 `jobId`，请通过 `job_status` 读取最终结果后再判断采集是否成功。
+## 从 v0.2.0 升级
 
-## 从 v0.1.0 升级
+1. 下载 `harmonyos-mcp-0.2.1-windows-x64.zip`，用 `SHA256SUMS.txt` 核对 SHA-256。需要自行构建时使用 `harmonyos-mcp-0.2.1-source.zip`。
+2. 停止旧服务，解压到新目录，保留个人配置。将客户端的程序路径指向新 EXE，沿用原有的 `--config` 参数。
+3. 确认 `harmonyos-mcp.exe --version` 输出 0.2.1，`tools/list` 返回 47 个工具，用 `env_doctor` 检查 DevEco Studio 和鸿蒙 SDK。
 
-1. Windows 用户下载 `harmonyos-mcp-0.2.0-windows-x64.zip`。自行编译时下载 `harmonyos-mcp-0.2.0-source.zip`。将下载文件的 SHA-256 与 `SHA256SUMS.txt` 中对应的值逐位比对。
-2. 停止旧服务，将 Windows 安装包解压到新目录。保留已有配置文件，避免用示例配置覆盖个人设置。
-3. 将 MCP 客户端的程序路径指向新的可执行文件，保留原有的 `--config` 路径。重启客户端，确认程序版本为 0.2.0，`tools/list` 返回 47 个工具，`env_doctor` 能找到 SDK。
+多语言截图可能超过首次调用的等待时间。任务仍在运行时，请保持同一 MCP 会话，通过 `job_status` 查询最终结果。`settleSeconds` 控制每次启动应用后的等待时间，`waitSeconds` 控制本次调用等多久返回。每次测试请使用新的输出目录。
 
-在下载目录中用 PowerShell 计算文件哈希。
-
-```powershell
-Get-FileHash -Algorithm SHA256 .\harmonyos-mcp-0.2.0-windows-x64.zip
-```
-
-在解压后的程序目录中查看版本。
-
-```powershell
-.\harmonyos-mcp.exe --version
-```
-
-## 现有客户端需要留意的行为
-
-- 使用自动选择时省略可选的 `device` 和 `project` 字段。显式传入空字符串会被拒绝，多台设备同时在线时要明确指定设备。
-- 限定应用的日志和 UI 查询在目标发生变化或窗口被遮挡时可能失败。先刷新设备列表或控件树，再决定是否重试。文字输入失败后请先核对编辑框中的实际内容。
-- 大型后台任务的响应可能带有 `truncated: true`。采集速度取决于设备，请检查实际帧数、清单和 `missedIntervals`。
-- `device_shell` 默认关闭。建议单独设置项目和缓存目录，启用写操作前请核对 [配置说明](README.zh-CN.md)。
-
-## 兼容性
-
-需要 Windows x64、DevEco Studio 和 HarmonyOS SDK。本版验证环境为 DevEco Studio 26.0.1 和 HarmonyOS 7.0 电脑模拟器（2in1，API 26）。示例工程默认生成用于模拟器的未签名调试包，在实体设备部署前需要配置签名。本轮未覆盖实体设备和所有 SDK 版本。系统镜像需要通过厂商安装器另行获取，下载受网络状况和服务可用性影响。
+运行环境需要 Windows x64、DevEco Studio 和兼容的 HarmonyOS SDK。示例默认生成供模拟器使用的未签名调试包，实体设备需要配置签名。

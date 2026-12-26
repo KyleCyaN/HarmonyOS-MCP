@@ -91,6 +91,9 @@ public:
     // A hidden-state assertion cannot rely on a partially parsed window list.
     bool ReadWindowsWithin(Array<WindowEntry>& windows, String& problem, uint64_t deadline, bool requireComplete = false,
                            bool* countMatches = nullptr, bool* deadlineReached = nullptr) const;
+    // missing is only set for a verified absence, never for an ambiguous or covered window.
+    bool ReadCaptureWindow(const CaptureChoice& choice, WindowEntry& selected, String& problem,
+                           uint64_t deadline = 0, bool* missing = nullptr) const;
     bool Capture(const CaptureChoice& choice, ImageResult& result, String& problem, uint32_t snapshotTimeoutMs = 30000,
                  bool* captureTimedOut = nullptr) const;
 private:

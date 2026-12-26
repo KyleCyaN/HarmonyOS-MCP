@@ -171,6 +171,18 @@ bool FindDownloadedImage(const EmulatorClient& client, const String& deviceType,
     return true;
 }
 
+// -force must never be replayed over an installed image or a partial file.
+// The installer can leave one empty version/device directory pair on failure.
+bool EmptyInstallTarget(const String& path, int levels = 2) {
+    Array<DirectoryEntry> entries;
+    uint32_t error = 0;
+    if (!ListDirectory(path, entries, error)) {
+        return levels == 2 && (error == ERROR_PATH_NOT_FOUND || error == ERROR_FILE_NOT_FOUND);
+    }
+    return entries.IsEmpty() || (levels > 0 && entries.Count() == 1 && entries[0].isDirectory && !entries[0].isLink &&
+        EmptyInstallTarget(JoinPath(path, entries[0].name), levels - 1));
+}
+
 class ImageInstallTask : public JobTask {
 public:
     ImageInstallTask(const Configuration& configuration, const String& deviceTypeText, const String& osVersionText)
@@ -189,7 +201,6 @@ public:
             return false;
         }
         EmulatorClient client(usedConfiguration, &cancellation);
-        progress.Report(String("Downloading the system image"));
         Array<String> arguments;
         arguments.Push(String("-install"));
         arguments.Push(String("-deviceType"));
@@ -201,23 +212,70 @@ public:
             arguments.Push(usedConfiguration.emulatorImageRoot);
         }
         arguments.Push(String("-force"));
-        if (!root.Verify(usedConfiguration, problem)) {
-            result.SetText("problem", problem);
-            return false;
-        }
-        const EmulatorOutcome outcome = client.Run(arguments, 4 * 60 * 60 * 1000);
-        // The official installer can report a regional refusal on either stream
-        // with exit code 0. Even a preexisting image cannot prove success.
-        const String diagnostic = outcome.output.Trim();
-        if (diagnostic.Contains("available only in the Chinese mainland") ||
-            outcome.problem.Contains("available only in the Chinese mainland")) {
-            result.SetText("problem", "The emulator installer reports that downloads are available only in the Chinese mainland.");
-            result.SetText("reason", "regionUnavailable");
-            return false;
-        }
-        if (!outcome.succeeded) {
-            result.SetText(String("problem"), outcome.problem);
-            return false;
+        const String store = ImageStore(usedConfiguration);
+        const bool fresh = !usedConfiguration.emulatorImageRoot.IsEmpty() && EmptyInstallTarget(store);
+        const uint64_t deadline = GetTickCount64() + 4 * 60 * 60 * 1000;
+        for (int attempt = 1; ; ++attempt) {
+            if (!root.Verify(usedConfiguration, problem)) {
+                result.SetText("problem", problem);
+                return false;
+            }
+            if (attempt > 1 && !EmptyInstallTarget(store)) {
+                result.SetText("problem", "Download interrupted. The image directory contains data. Automatic retry skipped.");
+                result.SetText("reason", "downloadInterrupted");
+                return false;
+            }
+            const uint64_t now = GetTickCount64();
+            if (cancellation.IsSignaled() || now >= deadline) {
+                result.SetText("problem", cancellation.IsSignaled() ? "The operation was cancelled." : "Image installation timed out.");
+                return false;
+            }
+            progress.Report(String::Format("Downloading the system image (attempt %d)", attempt));
+            result.SetInteger("attempts", attempt);
+            const EmulatorOutcome outcome = client.Run(arguments, static_cast<uint32_t>(deadline - now));
+            if (!outcome.completed) {
+                result.SetText("problem", outcome.problem);
+                return false;
+            }
+            // The installer may write errors to either stream and still exit with zero.
+            const String diagnostic = (outcome.output + "\n" + outcome.problem).ToLower();
+            if (diagnostic.Contains("available only in the chinese mainland")) {
+                result.SetText("problem", "The emulator installer reports that downloads are available only in the Chinese mainland.");
+                result.SetText("reason", "regionUnavailable");
+                return false;
+            }
+            const bool certificate = diagnostic.Contains("certificate verify failed") || diagnostic.Contains("certificate has expired") ||
+                diagnostic.Contains("self-signed certificate") || diagnostic.Contains("hostname mismatch");
+            const bool tls = !certificate && (diagnostic.Contains("bad record mac") || diagnostic.Contains("unexpected eof while reading"));
+            const bool transfer = !certificate && (tls || diagnostic.Contains("connection reset by peer"));
+            if (transfer && attempt < 3 && fresh) {
+                result.SetText("retryReason", tls ? "tlsTransferInterrupted" : "connectionReset");
+                const uint32_t delay = attempt == 1 ? 2 : 5;
+                progress.Report(String::Format("Transfer interrupted. Checking for a safe retry in %u seconds.", delay));
+                if (!PauseFor(&cancellation, delay * 1000)) {
+                    result.SetText("problem", "The operation was cancelled.");
+                    return false;
+                }
+                continue;
+            }
+            if (transfer || diagnostic.Contains("download failed") || certificate) {
+                result.SetText("reason", certificate ? "certificateVerificationFailed" : tls ? "tlsTransferInterrupted" : "downloadFailed");
+                result.SetBoolean("retryable", transfer);
+                result.SetText("problem", tls ?
+                    "The image download was interrupted during TLS transfer. Check the connection before retrying." :
+                    "The installer could not download the image. Check network access and certificate trust.");
+                return false;
+            }
+            if (diagnostic.Contains("failed to open zip file") || diagnostic.Contains("can not unzip file")) {
+                result.SetText("reason", "imageExtractionFailed");
+                result.SetText("problem", "The installer could not open or extract the image archive. Check storage and permissions.");
+                return false;
+            }
+            if (!outcome.succeeded) {
+                result.SetText("problem", outcome.problem);
+                return false;
+            }
+            break;
         }
         String foundVersion;
         if (!root.Verify(usedConfiguration, problem) || !FindDownloadedImage(client, deviceType, osVersion, foundVersion, problem) ||

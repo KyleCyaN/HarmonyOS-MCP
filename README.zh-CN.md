@@ -1,6 +1,6 @@
 # HarmonyOS-MCP
 
-[English](README.md) · [v0.2.0 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
+[English](README.md) · [v0.2.1 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
 
 [![HarmonyOS-MCP 构建、操作并测试示例应用 Kairos](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
@@ -986,7 +986,7 @@ mcpServers:
 
 ## 工具
 
-0.2.0 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
+0.2.1 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
 
 | 类别 | 工具 |
 |---|---|
@@ -1014,6 +1014,9 @@ mcpServers:
 - `device_file` 拉取时，已有的本地目录是容器。将设备上的 `/data/local/tmp/media` 拉到已有的 `D:\demo\downloads` 目录，将生成 `D:\demo\downloads\media`。重试时仍传入同一个父目录。若传入刚创建的 `media` 目录，目标就会变成 `media\media`。即使指定 `overwrite=true` 也不会覆盖或合并已有的目标目录。
 - 传入应用名、控件 ID 等范围参数时请提供有效值。不要用空字符串表示省略。切换产品后，`app_run` 和设备测试按选定产品的实际包名操作。
 - MCP 请求使用 UTF-8。单条请求最多包含 65,536 个 JSON 值，每个对象最多 512 个成员，JSON 编码后的请求 ID 最多 4,096 字节。客户端关闭输入后应继续读取剩余响应。服务退出时有 15 秒用于排空响应和收尾。
+
+- 多语言截图的 `settleSeconds` 默认每次等待 8 秒。程序会检查窗口稳定性，确认应用已退出后每种语言最多重新启动一次。任务仍在运行时请通过 `job_status` 查看进度。
+- 已确认的镜像安装遇到特定传输中断时，在明确指定的空镜像目录最多自动重试两次。若目录中已有文件则不自动重试。可查看 `attempts` 和 `retryReason`。
 
 ### 窗口、画面与鼠标操作
 
