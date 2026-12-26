@@ -31,8 +31,8 @@ public:
         ParseJson(String(inputSchemaText), schema, error);
         description.inputSchema = Move(schema);
         description.readOnly = false;
-        description.destructive = false;
-        description.idempotent = true;
+        description.destructive = true; // cancel interrupts work, including installs and builds
+        description.idempotent = false;
         description.openWorld = false;
         return description;
     }
@@ -64,29 +64,30 @@ public:
         }
         if (action == String("get")) {
             const int64_t waitSeconds = arguments.GetInteger(String("waitSeconds"), 0);
-            if (waitSeconds > 0) {
-                (void)context.jobs->WaitForFinish(identifier, static_cast<uint32_t>(waitSeconds) * 1000, context.cancellation);
-            }
             JobSnapshot snapshot;
-            if (!context.jobs->Snapshot(identifier, snapshot)) {
+            const uint32_t waitMilliseconds = waitSeconds > 0 ? static_cast<uint32_t>(waitSeconds) * 1000 : 0;
+            if (!context.jobs->Snapshot(identifier, snapshot, waitMilliseconds, context.cancellation)) {
                 return UnknownJob(identifier);
             }
-            return ToolResult::SuccessWithData(JobToJson(snapshot, true));
+            const JsonValue data = JobStatusData(snapshot);
+            ToolResult answer = ToolResult::SuccessWithData(data);
+            if (!snapshot.jpeg.IsEmpty() && !data.GetBoolean("truncated")) {
+                answer.AddImage(snapshot.jpeg, "image/jpeg");
+            }
+            return answer;
         }
         JobSnapshot snapshot;
-        if (!context.jobs->Snapshot(identifier, snapshot)) {
+        bool wasRunning = false;
+        if (!context.jobs->CancelAndSnapshot(identifier, snapshot, wasRunning, 5000, context.cancellation)) {
+            if (context.cancellation && context.cancellation->IsSignaled()) {
+                return ToolResult::Failure("The cancellation request was withdrawn.");
+            }
             return UnknownJob(identifier);
         }
-        if (snapshot.state != JobState::Running) {
+        if (!wasRunning) {
             return ToolResult::Failure(String::Format("Job %s is not running; its state is %s.", identifier.Data(), JobStateName(snapshot.state)));
         }
-        (void)context.jobs->Cancel(identifier);
-        (void)context.jobs->WaitForFinish(identifier, 5000, context.cancellation);
-        JobSnapshot cancelledSnapshot;
-        if (!context.jobs->Snapshot(identifier, cancelledSnapshot)) {
-            return UnknownJob(identifier);
-        }
-        return ToolResult::SuccessWithData(JobToJson(cancelledSnapshot, true));
+        return ToolResult::SuccessWithData(JobStatusData(snapshot));
     }
 };
 

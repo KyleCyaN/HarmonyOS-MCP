@@ -18,7 +18,8 @@ const char* const inputSchemaText =
     "\"bundleName\":{\"type\":\"string\",\"minLength\":7,\"maxLength\":128,\"description\":\"Unique identifier, for example com.example.myapp.\"},"
     "\"template\":{\"type\":\"string\",\"enum\":[\"arkts\",\"native\"],\"description\":\"native adds a C++ library. Default arkts.\"},"
     "\"deviceTypes\":{\"type\":\"array\",\"minItems\":1,\"maxItems\":3,\"items\":{\"type\":\"string\",\"enum\":[\"phone\",\"tablet\",\"2in1\"]},\"description\":\"Default: phone and 2in1.\"},"
-    "\"compatibleSdkVersion\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":32,\"description\":\"Lowest supported system version. Default 5.0.5(17).\"}"
+    "\"compatibleSdkVersion\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":32,\"description\":\"Lowest supported system version. Default 5.0.5(17). "
+    "The target uses the installed SDK when available and compatible, otherwise this minimum.\"}"
     "},\"required\":[\"directory\",\"name\",\"bundleName\"],\"additionalProperties\":false}";
 
 const uint32_t iconSize = 216;
@@ -125,7 +126,7 @@ const TemplateFile bothFiles[] = {
     "vendor": "example",
     "versionCode": 1000000,
     "versionName": "1.0.0",
-    "icon": "$media:app_icon",
+    "icon": "$media:layered_image",
     "label": "$string:app_name"
   }
 }
@@ -136,6 +137,17 @@ const TemplateFile bothFiles[] = {
   ]
 }
 )file"},
+    {"AppScope/resources/base/media/layered_image.json", R"file({
+  "layered-image": {
+    "background": "$media:launcher_background",
+    "foreground": "$media:launcher_foreground"
+  }
+}
+)file"},
+    {"AppScope/resources/base/media/launcher_background.svg", R"file(<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216" viewBox="0 0 216 216"><rect x="0" y="0" width="216" height="216" fill="#0A59F7"/></svg>
+)file"},
+    {"AppScope/resources/base/media/launcher_foreground.svg", R"file(<svg xmlns="http://www.w3.org/2000/svg" width="216" height="216" viewBox="0 0 216 216"><rect x="72" y="72" width="72" height="72" fill="#FFFFFF"/></svg>
+)file"},
     {"build-profile.json5", R"file({
   "app": {
     "signingConfigs": [],
@@ -143,6 +155,7 @@ const TemplateFile bothFiles[] = {
       {
         "name": "default",
         "compatibleSdkVersion": "@SDK@",
+        "targetSdkVersion": "@TARGET_SDK@",
         "runtimeOS": "HarmonyOS",
         "buildOption": {
           "strictMode": {
@@ -224,7 +237,7 @@ export default {
         "name": "EntryAbility",
         "srcEntry": "./ets/entryability/EntryAbility.ets",
         "description": "$string:ability_desc",
-        "icon": "$media:app_icon",
+        "icon": "$media:layered_image",
         "label": "$string:ability_label",
         "startWindowIcon": "$media:app_icon",
         "startWindowBackground": "$color:start_window_background",
@@ -463,14 +476,61 @@ bool IsValidProjectName(const String& name) {
     return true;
 }
 
-bool IsValidSdkVersion(const String& version) {
-    for (size_t i = 0; i < version.Length(); ++i) {
-        const char character = version[i];
-        if (!IsDigit(character) && character != '.' && character != '(' && character != ')') {
+struct SdkVersion {
+    int64_t platform[3] = {};
+    int64_t api = 0;
+};
+
+bool ParseSdkVersion(const String& version, SdkVersion& parsed) {
+    // Three numeric components, optionally followed by a positive API level in parentheses.
+    size_t position = 0;
+    for (int part = 0; part < 4; ++part) {
+        const size_t start = position;
+        while (position < version.Length() && IsDigit(version[position])) {
+            ++position;
+        }
+        int64_t number = 0;
+        if (start == position || !version.Substring(start, position - start).ParseInteger(number) || number > INT32_MAX) {
+            return false;
+        }
+        if (part == 3) {
+            parsed.api = number;
+            return number > 0 && position + 1 == version.Length() && version[position] == ')';
+        }
+        parsed.platform[part] = number;
+        if (position == version.Length()) {
+            return part == 2;
+        }
+        if (version[position++] != (part == 2 ? '(' : '.')) {
             return false;
         }
     }
-    return true;
+    return false;
+}
+
+String TargetSdkVersion(const Configuration& configuration, const String& fallback, const SdkVersion& minimum) {
+    const JsonValue sdk = configuration.ReadSdkMetadata();
+    const String platform = sdk.GetText("platformVersion");
+    const String apiText = sdk.GetText("apiVersion");
+    SdkVersion installed;
+    int64_t api = 0;
+    if (platform.Length() > 32 || !ParseSdkVersion(platform, installed) || installed.api != 0 ||
+        !apiText.ParseInteger(api) || api < 8 || api > INT32_MAX || api < minimum.api || apiText[0] == '0') {
+        return fallback;
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        if (installed.platform[i] < minimum.platform[i]) {
+            return fallback;
+        }
+        if (installed.platform[i] > minimum.platform[i]) {
+            break;
+        }
+    }
+    // HarmonyOS SDKs from API 26 use dotted API versions, e.g. 26.0.1 instead of 5.0.5(17).
+    if (api >= 26) {
+        return installed.platform[0] == api ? platform : fallback;
+    }
+    return installed.platform[0] < 26 ? platform + "(" + apiText + ")" : fallback;
 }
 
 struct ProjectFields {
@@ -478,6 +538,7 @@ struct ProjectFields {
     String etsName;
     String bundleName;
     String sdkVersion;
+    String targetSdkVersion;
     String modelVersion;
     String devicesText;
 };
@@ -487,31 +548,58 @@ String EscapeForEts(const String& name) {
 }
 
 String RenderContent(const String& content, const ProjectFields& fields, bool etsText) {
-    String rendered = content.Replace(String("@NAME@"), etsText ? fields.etsName : fields.name);
-    rendered = rendered.Replace(String("@BUNDLE@"), fields.bundleName);
-    rendered = rendered.Replace(String("@SDK@"), fields.sdkVersion);
-    rendered = rendered.Replace(String("@MODEL@"), fields.modelVersion);
-    rendered = rendered.Replace(String("@DEVICES@"), fields.devicesText);
+    String rendered;
+    size_t cursor = 0;
+    while (cursor < content.Length()) {
+        const size_t start = content.IndexOf("@", cursor);
+        if (start == String::notFound) {
+            rendered.Append(content.Substring(cursor));
+            break;
+        }
+        rendered.Append(content.Substring(cursor, start - cursor));
+        cursor = start + 1;
+        const size_t end = content.IndexOf("@", cursor);
+        const String key = content.Substring(cursor, end == String::notFound ? 0 : end - cursor);
+        if (key == "NAME") {
+            rendered.Append(etsText ? fields.etsName : fields.name);
+        } else if (key == "SDK") {
+            rendered.Append(fields.sdkVersion);
+        } else if (key == "TARGET_SDK") {
+            rendered.Append(fields.targetSdkVersion);
+        } else if (key == "MODEL") {
+            rendered.Append(fields.modelVersion);
+        } else if (key == "BUNDLE") {
+            rendered.Append(fields.bundleName);
+        } else if (key == "DEVICES") {
+            rendered.Append(fields.devicesText);
+        } else {
+            // Preserve ArkTS decorators and package names.
+            rendered.AppendCharacter('@');
+            continue;
+        }
+        cursor = end + 1;
+    }
     return rendered;
 }
 
-bool WriteProjectFile(const String& projectDirectory, const String& relativePath, const String& content, String& problem) {
-    const String fullPath = JoinPath(projectDirectory, relativePath);
-    uint32_t systemError = 0;
-    if (!CreateDirectories(ParentOf(fullPath), systemError) || !WriteWholeFile(fullPath, content, systemError)) {
-        problem = String::Format("The file %s could not be written: %s", fullPath.Data(), DescribeSystemError(systemError).Data());
+bool ContinueCreation(const Event* cancellation, String& problem) {
+    if (cancellation && cancellation->IsSignaled()) {
+        problem = "Project creation was cancelled.";
         return false;
     }
     return true;
 }
 
-bool WriteTemplateFiles(const String& projectDirectory, const TemplateFile* files, size_t fileCount, const ProjectFields& fields,
-                        JsonValue& fileList, String& problem) {
+bool WriteTemplateFiles(ProtectedOutputDirectory& output, const String& projectDirectory, const TemplateFile* files,
+                        size_t fileCount, const ProjectFields& fields, const Event* cancellation, JsonValue& fileList, String& problem) {
     for (size_t i = 0; i < fileCount; ++i) {
+        if (!ContinueCreation(cancellation, problem)) {
+            return false;
+        }
         const String relativePath(files[i].path);
         const bool etsText = relativePath.EndsWith(String(".ets"));
         const String rendered = RenderContent(String(files[i].content), fields, etsText);
-        if (!WriteProjectFile(projectDirectory, relativePath, rendered, problem)) {
+        if (!output.Write(JoinPath(projectDirectory, relativePath), rendered, false, problem)) {
             return false;
         }
         fileList.Push(JsonValue::FromText(relativePath));
@@ -546,7 +634,8 @@ public:
         if (sdkVersion.IsEmpty()) {
             sdkVersion = String("5.0.5(17)");
         }
-        if (!IsValidSdkVersion(sdkVersion)) {
+        SdkVersion minimum;
+        if (!ParseSdkVersion(sdkVersion, minimum)) {
             return ToolResult::Failure(String("compatibleSdkVersion must look like 5.0.5(17)."));
         }
 
@@ -618,32 +707,40 @@ public:
         fields.etsName = EscapeForEts(name);
         fields.bundleName = bundleName;
         fields.sdkVersion = sdkVersion;
+        fields.targetSdkVersion = TargetSdkVersion(configuration, sdkVersion, minimum);
         fields.modelVersion = modelVersion;
         fields.devicesText = devicesText;
 
-        JsonValue fileList = JsonValue::NewArray();
-        if (!WriteTemplateFiles(resolvedPath, bothFiles, sizeof(bothFiles) / sizeof(bothFiles[0]), fields, fileList, problem)) {
+        ProtectedOutputDirectory output;
+        if (!ContinueCreation(context.cancellation, problem) || !output.Open(configuration, resolvedPath, problem, true)) {
             return ToolResult::Failure(problem);
         }
-        if (useNative) {
-            if (!WriteTemplateFiles(resolvedPath, nativeFiles, sizeof(nativeFiles) / sizeof(nativeFiles[0]), fields, fileList, problem)) {
-                return ToolResult::Failure(problem);
-            }
-        } else {
-            if (!WriteTemplateFiles(resolvedPath, arktsFiles, sizeof(arktsFiles) / sizeof(arktsFiles[0]), fields, fileList, problem)) {
-                return ToolResult::Failure(problem);
-            }
+        JsonValue fileList = JsonValue::NewArray();
+        const TemplateFile* specific = useNative ? nativeFiles : arktsFiles;
+        const size_t count = useNative ? sizeof(nativeFiles) / sizeof(nativeFiles[0]) : sizeof(arktsFiles) / sizeof(arktsFiles[0]);
+        if (!WriteTemplateFiles(output, resolvedPath, bothFiles, sizeof(bothFiles) / sizeof(bothFiles[0]), fields,
+                                context.cancellation, fileList, problem) ||
+            !WriteTemplateFiles(output, resolvedPath, specific, count, fields, context.cancellation, fileList, problem)) {
+            output.Rollback(problem);
+            return ToolResult::Failure(problem);
         }
 
         const String icon = MakeIconImage();
         const char* const iconPaths[] = {"AppScope/resources/base/media/app_icon.png", "entry/src/main/resources/base/media/app_icon.png"};
         for (const char* iconPath : iconPaths) {
-            if (!WriteProjectFile(resolvedPath, String(iconPath), icon, problem)) {
+            if (!ContinueCreation(context.cancellation, problem) ||
+                !output.Write(JoinPath(resolvedPath, iconPath), icon, false, problem)) {
+                output.Rollback(problem);
                 return ToolResult::Failure(problem);
             }
             fileList.Push(JsonValue::FromText(String(iconPath)));
         }
 
+        if (!ContinueCreation(context.cancellation, problem)) {
+            output.Rollback(problem);
+            return ToolResult::Failure(problem);
+        }
+        output.Commit();
         JsonValue deviceList = JsonValue::NewArray();
         for (size_t i = 0; i < deviceTypes.Count(); ++i) {
             deviceList.Push(JsonValue::FromText(deviceTypes[i]));

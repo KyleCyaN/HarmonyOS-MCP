@@ -37,6 +37,20 @@ export struct BarChart {
     return 0.55;
   }
 
+  private label(day: DayValue): ResourceStr {
+    if (day.label === 'today') {
+      return $r('app.string.core_today');
+    }
+    if (day.label === new Date(day.dayStart).getDate().toString()) {
+      return day.label;
+    }
+    const names: Resource[] = [
+      $r('app.string.core_sun'), $r('app.string.core_mon'), $r('app.string.core_tue'), $r('app.string.core_wed'),
+      $r('app.string.core_thu'), $r('app.string.core_fri'), $r('app.string.core_sat')
+    ];
+    return names[new Date(day.dayStart).getDay()];
+  }
+
   build() {
     Column({ space: 8 }) {
       Row() {
@@ -63,7 +77,7 @@ export struct BarChart {
 
       Row() {
         ForEach(this.days, (day: DayValue) => {
-          Text(day.label)
+          Text(this.label(day))
             .layoutWeight(1)
             .textAlign(TextAlign.Center)
             .fontSize(12)

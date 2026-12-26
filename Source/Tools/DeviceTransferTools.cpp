@@ -4,7 +4,6 @@
 #include "App/Configuration.h"
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
-#include "Core/Process.h"
 #include "Tools/ToolSupport.h"
 
 namespace HarmonyMcp {
@@ -14,9 +13,9 @@ namespace {
 const char* const deviceFileSchemaText =
     "{\"type\":\"object\",\"properties\":{"
     "\"action\":{\"type\":\"string\",\"enum\":[\"push\",\"pull\"],\"description\":\"push copies to the device, pull copies from the device.\"},"
-    "\"localPath\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Absolute Windows path inside of an allowed project directory.\"},"
+    "\"localPath\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Absolute Windows path inside an allowed project directory. For pull, an existing directory is a container: the device basename is appended. Reuse the parent directory on retries to avoid nesting a second copy.\"},"
     "\"devicePath\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1024,\"description\":\"Absolute path on the device, for example /data/local/tmp/a.txt.\"},"
-    "\"overwrite\":{\"type\":\"boolean\",\"description\":\"Only for pull: replace existing local files. Default false.\"},"
+    "\"overwrite\":{\"type\":\"boolean\",\"description\":\"Only for pull: replace existing local files. Existing directories are never replaced or merged. Default false.\"},"
     "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
     "},\"required\":[\"action\",\"localPath\",\"devicePath\"],"
     "\"additionalProperties\":false}";
@@ -43,8 +42,6 @@ constexpr uint32_t fileTimeoutMilliseconds = 300000;
 constexpr uint32_t forwardTimeoutMilliseconds = 15000;
 constexpr int64_t defaultShellTimeoutSeconds = 30;
 constexpr size_t shellOutputMaximumBytes = 100000;
-
-const char* const exitMarker = "harmonyMcpExit=";
 
 ToolResult FailureWithConfiguration() {
     return ToolResult::Failure(String("The configuration is not available."));
@@ -76,7 +73,7 @@ ToolDescription MakeDeviceForwardDescription() {
     return MakeToolDescription(
         "device_forward",
         "Forward ports",
-        "Lists, adds or removes TCP port forwarding between this computer and a device.",
+        "Lists, adds or removes TCP port forwarding between this computer and a device. Adding a rule may expose a service to the other endpoint. Removing a rule can interrupt active connections.",
         deviceForwardSchemaText);
 }
 
@@ -125,12 +122,16 @@ public:
             }
         }
 
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
 
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
         String resultLocalPath = resolvedPath;
         HdcOutcome outcome;
         if (action == String("push")) {
@@ -146,14 +147,13 @@ public:
                     return ToolResult::Failure(problem);
                 }
             }
-            if ((FileExists(target) || DirectoryExists(target)) && !overwrite) {
+            if (DirectoryExists(target)) {
+                return ToolResult::Failure(String("An existing directory cannot be replaced: ") + target);
+            }
+            if (FileExists(target) && !overwrite) {
                 return ToolResult::Failure(String("The local path exists already; set overwrite to replace it: ") + target);
             }
-            uint32_t systemError = 0;
-            if (!CreateDirectories(ParentOf(target), systemError)) {
-                return ToolResult::Failure(String("The local directory could not be created: ") + DescribeSystemError(systemError));
-            }
-            outcome = client.ReceivePath(serial, devicePath, target, fileTimeoutMilliseconds);
+            outcome = client.ReceivePath(serial, devicePath, target, fileTimeoutMilliseconds, overwrite);
             resultLocalPath = target;
         }
         if (!outcome.succeeded) {
@@ -172,7 +172,10 @@ public:
 class DeviceForwardTool : public Tool {
 public:
     ToolDescription Describe() const override {
-        return MakeDeviceForwardDescription();
+        ToolDescription description = MakeDeviceForwardDescription();
+        description.destructive = true;
+        description.openWorld = true;
+        return description;
     }
 
     ToolResult Execute(const JsonValue& arguments, const ToolContext& context) override {
@@ -205,10 +208,10 @@ public:
             deviceNode = MakeNodeText(devicePortNode->AsInteger(0));
         }
 
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
 
@@ -239,6 +242,10 @@ public:
             return ToolResult::SuccessWithData(data);
         }
 
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
         const String firstNode = reverse ? deviceNode : hostNode;
         const String secondNode = reverse ? hostNode : deviceNode;
         Array<String> hdcArguments;
@@ -288,53 +295,28 @@ public:
         const String command = arguments.GetText(String("command"));
         const int64_t timeoutSeconds = arguments.GetInteger(String("timeoutSeconds"), defaultShellTimeoutSeconds);
 
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
 
-        const String fullCommand = command + String("\necho harmonyMcpExit=$?");
-        const HdcOutcome outcome = client.Shell(serial, fullCommand, static_cast<uint32_t>(timeoutSeconds) * 1000);
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
+        const HdcOutcome outcome = client.ShellWithStatus(serial, command, static_cast<uint32_t>(timeoutSeconds) * 1000);
         if (!outcome.succeeded) {
-            return ToolResult::Failure(outcome.problem);
-        }
-
-        const Array<String> lines = outcome.output.SplitLines();
-        String text;
-        bool exitCodeKnown = false;
-        int64_t exitCode = 0;
-        size_t markerIndex = lines.Count();
-        for (size_t i = lines.Count(); i > 0; --i) {
-            const size_t index = i - 1;
-            if (!lines[index].StartsWith(String(exitMarker))) {
-                continue;
-            }
-            markerIndex = index;
-            const String markerText(exitMarker);
-            if (lines[index].Substring(markerText.Length()).Trim().ParseInteger(exitCode)) {
-                exitCodeKnown = true;
-            }
-            break;
-        }
-        if (markerIndex == lines.Count()) {
-            text = outcome.output;
-        } else {
-            for (size_t i = 0; i < markerIndex; ++i) {
-                if (i > 0) {
-                    text.AppendCharacter('\n');
-                }
-                text.Append(lines[i]);
-            }
+            return ToolResult::Failure(LimitText(outcome.problem, shellOutputMaximumBytes));
         }
 
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
-        if (exitCodeKnown) {
-            data.SetInteger(String("exitCode"), exitCode);
+        if (outcome.shellExitCode >= 0) {
+            data.SetInteger(String("exitCode"), outcome.shellExitCode);
         }
-        data.SetText(String("output"), LimitText(text, shellOutputMaximumBytes));
+        data.SetText(String("output"), LimitText(outcome.output, shellOutputMaximumBytes));
         return ToolResult::SuccessWithData(data);
     }
 };

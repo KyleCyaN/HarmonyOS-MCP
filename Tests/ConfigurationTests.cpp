@@ -81,6 +81,18 @@ String OtherDrive() {
     return String("E");
 }
 
+bool MakeConfigurationLink(const String& path, const String& target) {
+    const WideString name(path);
+    const WideString destination(target);
+    const DWORD flags = SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (CreateSymbolicLinkW(name.Data(), destination.Data(), flags)) {
+        return true;
+    }
+    const DWORD error = GetLastError();
+    CHECK(error == ERROR_PRIVILEGE_NOT_HELD || error == ERROR_INVALID_PARAMETER || error == ERROR_ACCESS_DENIED);
+    return false;
+}
+
 }  // namespace
 
 TEST_CASE(ConfigurationFromFile) {
@@ -142,6 +154,33 @@ TEST_CASE(ConfigurationPrecedence) {
     RemoveFile(path, systemError);
 }
 
+TEST_CASE(ConfigurationRejectsExplicitEmptyRoots) {
+    FakeEnvironment environment;
+    environment.directory = "E:\\Work\\Default";
+    environment.SetVariable("HARMONY_MCP_PROJECT_ROOTS", "E:\\Broader");
+    Configuration configuration;
+    String problem;
+    const char* const invalid[] = {
+        R"({"projectRoots":[]})",
+        R"({"projectRoots":[""]})",
+        R"({"projectRoots":["  "]})",
+        R"({"projectRoots":["E:/One",""]})"
+    };
+    for (const char* contents : invalid) {
+        const String path = WriteScratchFile("ConfigurationEmptyRoots.json", contents);
+        CHECK(!LoadConfiguration(path, environment, configuration, problem));
+        CHECK(problem.Contains("projectRoots"));
+        uint32_t error = 0;
+        CHECK(RemoveFile(path, error));
+    }
+    const String path = WriteScratchFile("ConfigurationMissingRoots.json", "{}");
+    REQUIRE(LoadConfiguration(path, environment, configuration, problem));
+    REQUIRE(configuration.projectRoots.Count() == 1);
+    CHECK_TEXT(configuration.projectRoots[0].Data(), "E:\\Broader");
+    uint32_t error = 0;
+    CHECK(RemoveFile(path, error));
+}
+
 TEST_CASE(ConfigurationRootsFromVariable) {
     FakeEnvironment environment;
     environment.SetVariable("HARMONY_MCP_PROJECT_ROOTS", "E:\\One;;E:\\Two");
@@ -157,19 +196,109 @@ TEST_CASE(ConfigurationRootsFromVariable) {
 
 TEST_CASE(ConfigurationDefaultRoot) {
     FakeEnvironment environment;
-    environment.directory = String("E:\\Work\\App");
+    environment.directory = NormalizePath("ConfigurationScratch\\DefaultProject");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(environment.directory, error));
     Configuration configuration;
     String problem;
     REQUIRE(LoadConfiguration(String(), environment, configuration, problem));
     CHECK_INTEGER(configuration.projectRoots.Count(), 1u);
     if (configuration.projectRoots.Count() == 1) {
-        CHECK_TEXT(configuration.projectRoots[0].Data(), "E:\\Work\\App");
+        CHECK_TEXT(configuration.projectRoots[0].Data(), environment.directory.Data());
     }
 
     FakeEnvironment rootEnvironment;
     rootEnvironment.directory = String("E:\\");
     REQUIRE(LoadConfiguration(String(), rootEnvironment, configuration, problem));
     CHECK_INTEGER(configuration.projectRoots.Count(), 0u);
+}
+
+TEST_CASE(ConfigurationBindsProjectAndCacheRoots) {
+    const String scratch = NormalizePath("ConfigurationScratch\\Bindings");
+    const String first = JoinPath(scratch, "first");
+    const String second = JoinPath(scratch, "second");
+    const String alias = JoinPath(scratch, "link");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(first, error));
+    REQUIRE(CreateDirectories(second, error));
+    if (!MakeConfigurationLink(alias, first)) {
+        return;
+    }
+    FakeEnvironment environment;
+    environment.SetVariable("HARMONY_MCP_PROJECT_ROOTS", alias.Data());
+    environment.SetVariable("HARMONY_MCP_CACHE_ROOT", alias.Data());
+    Configuration configuration;
+    String problem;
+    String resolved;
+    const String config = WriteScratchFile("BoundRoots.json", R"({"allowSystemDrive":true})");
+    REQUIRE(LoadConfiguration(config, environment, configuration, problem));
+    CHECK(configuration.CheckWritePath(JoinPath(alias, "file.txt"), resolved, problem));
+    CHECK(SamePath(resolved, JoinPath(first, "file.txt")));
+    REQUIRE(RemoveEmptyDirectory(alias, error));
+    REQUIRE(MakeConfigurationLink(alias, second));
+    CHECK(!configuration.CheckReadPath(JoinPath(alias, "file.txt"), resolved, problem));
+    CHECK(!configuration.CheckWritePath(JoinPath(second, "file.txt"), resolved, problem));
+    CHECK(!configuration.PrepareCacheDirectory("lint", resolved, problem));
+    CHECK(!DirectoryExists(JoinPath(second, "lint")));
+    CHECK(RemoveEmptyDirectory(alias, error));
+    CHECK(RemoveFile(config, error));
+}
+
+TEST_CASE(ConfigurationDefaultRejectsRedirectedSystemRoot) {
+    const String root = NormalizePath("ConfigurationScratch\\FakeWindows");
+    const String child = JoinPath(root, "System");
+    const String alias = NormalizePath("ConfigurationScratch\\AliasOfSystem");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(child, error));
+    FakeEnvironment environment;
+    environment.SetVariable("SystemRoot", root.Data());
+    environment.directory = child;
+    Configuration configuration;
+    String problem;
+    REQUIRE(LoadConfiguration(String(), environment, configuration, problem));
+    CHECK(configuration.projectRoots.IsEmpty());
+    if (!MakeConfigurationLink(alias, child)) {
+        return;
+    }
+    environment.directory = alias;
+    CHECK(LoadConfiguration(String(), environment, configuration, problem));
+    CHECK(configuration.projectRoots.IsEmpty());
+    CHECK(RemoveEmptyDirectory(alias, error));
+}
+
+TEST_CASE(ProtectedOutputRechecksBeforeCreatingOrWriting) {
+    const String root = NormalizePath("ConfigurationScratch\\Output");
+    const String folder = JoinPath(root, "shots");
+    const String other = JoinPath(root, "other");
+    const String file = JoinPath(folder, "image.jpg");
+    Configuration configuration;
+    configuration.projectRoots.Push(root);
+    configuration.allowSystemDrive = true;
+    String resolved;
+    String problem;
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(other, error));
+    REQUIRE(configuration.CheckWritePath(file, resolved, problem));
+    if (MakeConfigurationLink(folder, other)) {
+        ProtectedOutputDirectory redirected;
+        CHECK(!redirected.Open(configuration, ParentOf(resolved), problem));
+        CHECK(!FileExists(JoinPath(other, "image.jpg")));
+        REQUIRE(RemoveEmptyDirectory(folder, error));
+    }
+    {
+        ProtectedOutputDirectory output;
+        REQUIRE(output.Open(configuration, folder, problem));
+        CHECK(!MovePath(folder, JoinPath(root, "moved"), error, false));
+        REQUIRE(output.Write(resolved, "first", false, problem));
+        CHECK(!output.Write(resolved, "conflict", false, problem));
+        CHECK(!output.Write(JoinPath(other, "image.jpg"), "other", true, problem));
+        REQUIRE(output.Write(resolved, "second", true, problem));
+    }
+    String content;
+    REQUIRE(ReadWholeFile(file, 32, content, error));
+    CHECK_TEXT(content.Data(), "second");
+    CHECK(RemoveFile(file, error));
+    CHECK(RemoveEmptyDirectory(folder, error));
 }
 
 TEST_CASE(ConfigurationRejectsBadFile) {

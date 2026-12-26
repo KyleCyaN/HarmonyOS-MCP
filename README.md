@@ -1,6 +1,6 @@
 # HarmonyOS-MCP
 
-[中文说明](README.zh-CN.md)
+[中文说明](README.zh-CN.md) · [v0.2.0 release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
 [![HarmonyOS-MCP builds, operates and tests the app Kairos](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
@@ -48,8 +48,8 @@ Most clients read a JSON file with this content:
 - If the file already contains `mcpServers`, add only the entry `harmonyos` to it and separate the entries with a comma. Do not replace your other servers.
 - `~` stands for your user directory, `%USERPROFILE%`. If a file or directory does not exist yet, create it.
 - The commands below are for PowerShell. The quotes around `'--'` are needed there, because PowerShell otherwise drops the two dashes for clients that were installed with npm. In the Command Prompt write `--` without quotes.
-- One call of a tool takes up to about 50 seconds; longer work continues in the background and is read with `job_status`. The time limit of the client must therefore be at least 60 seconds. The examples set it where the default is short or can be set per server.
-- Set `projectRoots` in the configuration file. Otherwise the server uses the directory in which the client starts it, and that differs between clients.
+- Set the client timeout to at least 60 seconds. Tools with `waitSeconds` wait up to 50 seconds for a job. Use 0 to return a job ID immediately. Device selection, preparation and response transfer can take additional time. Other tools depend on device and network latency.
+- Set `projectRoots` to keep the same project directories across clients. If omitted, the server checks `HARMONY_MCP_PROJECT_ROOTS` first, then the client's working directory.
 
 ### Overview
 
@@ -970,12 +970,14 @@ Clients that run only in the cloud or in a browser cannot start a program on you
 
 ## Configuration
 
-Set at least `projectRoots` and `cacheRoot`; the other entries are optional. The file is given with `--config` or with the variable `HARMONY_MCP_CONFIG`. An entry of the file wins over its variable.
+We recommend setting `projectRoots` and `cacheRoot`. Select the file with `--config` or the variable `HARMONY_MCP_CONFIG`. An entry in the file takes precedence over its environment variable.
+
+If you omit `projectRoots`, the server uses `HARMONY_MCP_PROJECT_ROOTS`. If that provides no directories, the server uses its working directory unless it is a drive root or inside the Windows directory. An explicit empty array (`[]`) or an empty path in the array is a configuration error and prevents startup.
 
 | Entry | Variable | Meaning |
 |---|---|---|
 | `devecoHome` | `HARMONY_MCP_DEVECO_HOME` | Directory of DevEco Studio. Default: found in the registry. |
-| `projectRoots` | `HARMONY_MCP_PROJECT_ROOTS` (separated by `;`) | Local files are read and written only inside these directories and `cacheRoot`. Default: the directory in which the server starts. |
+| `projectRoots` | `HARMONY_MCP_PROJECT_ROOTS` (separated by `;`) | Array of absolute paths. Local files are read and written only inside these directories and `cacheRoot`. |
 | `cacheRoot` | `HARMONY_MCP_CACHE_ROOT` | Directory for the caches of ohpm and hvigor. Without it, projects cannot be built unless `allowSystemDrive` is `true`. |
 | `emulatorImageRoot` | `HARMONY_MCP_IMAGE_ROOT` | Directory that contains `system-image`. Default: the setting of DevEco Studio. |
 | `emulatorInstancePath` | `HARMONY_MCP_INSTANCE_PATH` | Directory of the emulators. Default: the setting of DevEco Studio. |
@@ -983,6 +985,8 @@ Set at least `projectRoots` and `cacheRoot`; the other entries are optional. The
 | `allowDeviceShell` | | `true` turns the tool `device_shell` on. Default `false`. |
 
 ## Tools
+
+The 0.2.0 source tree provides 47 tools. Use `tools/list` to check which tools your running server exposes.
 
 | Area | Tools |
 |---|---|
@@ -992,12 +996,51 @@ Set at least `projectRoots` and `cacheRoot`; the other entries are optional. The
 | Projects | `project_create`, `project_info`, `project_deps`, `project_build`, `project_clean`, `project_lint` |
 | Apps | `app_run`, `app_install`, `app_uninstall`, `app_launch`, `app_stop`, `app_info` |
 | User interface | `ui_tree`, `ui_screenshot`, `ui_action`, `ui_wait` |
+| Windows and frames | `window_list`, `window_wait`, `window_trace`, `frame_capture` |
+| Mouse | `mouse_drag`, `mouse_down`, `mouse_move`, `mouse_up` |
 | Diagnosis | `log_read`, `crash_read`, `perf_snapshot` |
 | Tests | `test_run` |
 | Documents | `docs_search`, `docs_read` |
 | Translations | `i18n_check`, `i18n_screenshots` |
 
-Work that takes long, such as a build, returns a `jobId`. `job_status` waits for it, shows its result or cancels it.
+Builds, application installation, emulator management and file transfers can return a `jobId`. Use `job_status` to wait, read the result or cancel. Cancelling a request before the server commits its response also requests cancellation of its job. After that, use `job_status` with `cancel`. Each server runs up to four jobs at a time. Retry later if the project or device is busy.
+
+- In `project_create`, `compatibleSdkVersion` sets the minimum system version. When building an example or a generated project with a different SDK, check `targetSdkVersion` in the project's `build-profile.json5`.
+- `app_run` and device tests only auto-install packages attributable to the build. Clean and rebuild ambiguous outputs. Use `skipBuild=true` only for known existing packages. For background runs, retrieve the launch screenshot with `job_status` and `get`.
+- `test_run` defaults to a 600-second `timeoutSeconds` budget. Locally it covers the entire `hvigor test` command including its build stage. On a device it starts after build and installation and includes any lock-screen retry.
+- `docs_read` returns `nextOffset` in bytes from the start of the document. To page through one section, repeat the same `heading` and pass `nextOffset` as `offset`.
+- `log_read` and `crash_read` restrict results to the supplied `app`. Omit `app` for a device-wide query. An explicit empty string is rejected.
+- `i18n_screenshots` preserves existing pictures unless you set `overwrite=true`. It reports failure if it cannot verify restoration of the original locale. In `i18n_check`, skipped files or directories and localized text without a base resource directory set `scanComplete=false`. The `truncated` flag refers only to the list of findings.
+- When pulling with `device_file`, an existing local directory is a container. Pulling `/data/local/tmp/media` into an existing `D:\demo\downloads` creates `D:\demo\downloads\media`. Reuse the parent directory on retry. Passing the new `media` directory as the destination would instead target `media\media`. Even with `overwrite=true`, existing destination directories cannot be replaced or merged.
+- Omit optional scope parameters such as the bundle name and control ID when unused. Empty strings are invalid. Both `app_run` and device tests use the effective bundle name for the selected product.
+- MCP requests use UTF-8. A request may contain up to 65,536 JSON values and each object may contain up to 512 members. A JSON-encoded request ID can be at most 4,096 bytes long. Keep reading responses after closing the input stream. The server allows 15 seconds for draining and cleanup.
+
+### Windows, frames and mouse input
+
+Use the selected device's display pixels for window bounds and mouse coordinates. When several devices are connected, pass the same `device` serial to each call. Check the target window and record only screens you have permission to capture.
+
+| Tool | How to use it |
+|---|---|
+| `window_list` | Filter by `app` or `windowId`. Set `all=true` to include hidden and system entries. Each row includes bounds, display ID, layer, bundle, process ID, visibility and focus. |
+| `window_wait` | Supply `app` or `windowId` and choose `visible` (default), `hidden` or `focused` as the `state`. For visible or focused windows, you can match `x`, `y`, `width` and `height` with a pixel `tolerance`. Use `stableSamples` for consecutive matches. `timeoutMs` defaults to 5000. Set it to 0 for one query. A timeout returns `matched=false`. |
+| `window_trace` | Sample windows with the same filters as `window_list`. An empty `windows` array means no entries matched that sample. Some systems update window bounds only after the drag ends. |
+| `frame_capture` | Set `saveTo` to an absolute directory under a project root or `cacheRoot`. Each run creates a new folder. The default `source="device"` saves device screenshots as JPEGs. Use `source="emulator"` for 32-bit BMPs of the selected local DevEco emulator's visible, unminimized client area, including its toolbar. Its scale and offset can differ from the device's. Capture never falls back to the Windows desktop. |
+| `mouse_drag` | Drag continuously with the left button from `x,y` to `toX,toY`. Set `durationMs` to 100–10000 ms (default 800). |
+| `mouse_down`, `mouse_move`, `mouse_up` | Down and move require `x,y`. Down and up accept `button` values `left`, `right` or `middle`. Always release the same button. If exactly one button is held, `mouse_up` can infer it. With several buttons held, specify `button`. Supply both coordinates or use the last known point for this device in the same session. |
+
+Each mouse call takes exclusive access to the device and fails immediately if it is busy. After a failed or cancelled gesture the server attempts to release the button and clears the saved position. Provide both coordinates on the next release. Some emulators lose the held-button state between calls. For a continuous drag use `mouse_drag`.
+
+To record a drag, send these three calls separately on one connection. Replace the example ID with one from `window_list`, choose a point on its title bar and adjust the destination and output path. Keep both returned job IDs and use `job_status` to retrieve each result after the drag.
+
+```json
+[
+  {"name":"window_trace","arguments":{"windowId":68,"durationMs":3000,"intervalMs":50,"waitSeconds":0}},
+  {"name":"frame_capture","arguments":{"saveTo":"E:\\HarmonyProjects\\captures","durationMs":3000,"waitSeconds":0}},
+  {"name":"mouse_drag","arguments":{"x":1950,"y":35,"toX":1400,"toY":535,"durationMs":820}}
+]
+```
+
+Both sampling tools accept `durationMs` (50–30000) and `intervalMs` (5–5000). Align samples on the same host using `startTickMs + tMs`. Inspect `queryMs` in the trace and `captureMs` in `manifest.json` for actual latency. `missedIntervals` estimates skipped sampling periods. It cannot measure display frame drops. A trace holds up to 500 samples or about 500 kB. Frame storage is capped at 768 MiB and `maxFrames` (default 180, maximum 600).
 
 ## Example
 
@@ -1008,7 +1051,9 @@ Work that takes long, such as a build, returns a `jobId`. `job_status` waits for
 - "Run the device tests of HelloHarmony."
 - "Are translations missing in HelloHarmony?"
 
-`Examples\Kairos` is the app from the video: a task board with drag and drop, a focus timer, statistics and a dark theme. Its texts are Chinese.
+`Examples\Kairos` is the app from the video. It has a drag-and-drop task board, a focus timer, statistics and a dark theme. The interface follows the system language. Chinese is the default, with English resources in `en_US`. Switching languages leaves your saved task titles and notes unchanged.
+
+To compare the two interfaces, ask the assistant to run Kairos on an emulator and use `i18n_screenshots` with `zh_CN` and `en_US`.
 
 ## Safety
 
@@ -1020,8 +1065,8 @@ Work that takes long, such as a build, returns a `jobId`. `job_status` waits for
 
 - With `cacheRoot` set, the `.ohpmrc` of your user directory is not read. Put settings for a private registry into the `.ohpmrc` of the project.
 - Paths on the device may contain only ASCII characters. Local paths may contain any characters.
-- Unsigned apps can be installed on emulators only. A real device needs a signing configuration in the project.
-- Some seconds after the first start of an app the system may ask whether to add it to the home screen. The question covers the app; answer it with `ui_action`.
+- The examples and projects generated by `project_create` have no signing configuration by default. Unsigned packages work only on emulators. To install on a real device, configure project signing in DevEco Studio and rebuild.
+- Some seconds after the first start of an app the system may ask whether to add it to the home screen. The prompt can obscure the app even after the app named in the prompt has been uninstalled. If a device test cannot find a control, inspect `ui_tree` and `window_list` without an `app` filter. Check which app the prompt names, resolve it with `ui_action` and retry the test.
 - When text is entered for the first time, the keyboard of the system may show its own terms. The server never accepts terms for you.
 - `perf_snapshot` counts frames only while the screen changes. The computer emulator reports no frames; measure them on a real device.
 - Huawei offers emulator images only in some regions.

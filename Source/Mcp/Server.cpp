@@ -1,5 +1,6 @@
 #include "Mcp/Server.h"
 
+#include "App/JobManager.h"
 #include "Mcp/SchemaValidator.h"
 
 #include <windows.h>
@@ -14,11 +15,14 @@ const char* const versionKey = "io.modelcontextprotocol/protocolVersion";
 const char* const capabilitiesKey = "io.modelcontextprotocol/clientCapabilities";
 const char* const serverInfoKey = "io.modelcontextprotocol/serverInfo";
 
+constexpr size_t queueByteLimit = 64 * 1024 * 1024;
+constexpr size_t identifierByteLimit = 4096;
+constexpr size_t errorEnvelopeBytes = 104;   // excludes the encoded id, leaves room for a 64-bit id at the minimum
+constexpr JsonParseLimits requestLimits{65536, 512, true};
+
 bool SameIdentifier(const JsonValue& left, const JsonValue& right) {
-    if (left.Kind() != right.Kind()) {
-        return false;
-    }
-    return left.Serialize() == right.Serialize();
+    return (left.IsInteger() && right.IsInteger() && left.AsInteger() == right.AsInteger()) ||
+           (left.IsText() && right.IsText() && left.AsText() == right.AsText());
 }
 
 bool IsLegacyVersion(const String& version) {
@@ -45,21 +49,179 @@ struct Server::CallRecord {
     Tool* tool = nullptr;
     bool modern = false;
     bool cancelled = false;    // guarded by Server::mutex
+    bool resultReady = false;  // Execute returned, serialization or delivery may still be pending
     bool done = false;         // guarded by Server::mutex
+    bool delivered = false;    // published by completion
+    bool replaced = false;
+    Event completion;
     Event cancellation;
     Thread thread;             // last member: destroyed (joined) first
 };
 
 Server::Server(const ServerOptions& serverOptions, const ToolRegistry& toolRegistry, const ToolContext& toolContext, MessageSink& messageSink)
     : options(serverOptions), registry(toolRegistry), baseContext(toolContext), sink(messageSink), legacySession(false) {
+    if (options.maximumResponseBytes > queueByteLimit) {
+        options.maximumResponseBytes = queueByteLimit;
+    }
+    if (options.maximumResponseBytes < 128 || !output.Start(RunOutput, this)) {
+        outputFailed = true;
+    }
 }
 
 Server::~Server() {
     CancelAll();
+    for (auto& call : calls) {
+        call->thread.Join();
+    }
+    {
+        MutexLock lock(mutex);
+        stopping = true;
+        ready.Signal();
+    }
+    output.Join();
     calls.Clear();
 }
 
+bool Server::OutputFailed() {
+    MutexLock lock(mutex);
+    return outputFailed || Stalled(30000);
+}
+
+bool Server::Stalled(uint64_t milliseconds) const {
+    if (!writing) {
+        return false;
+    }
+    const uint64_t progress = sink.LastProgress();
+    const uint64_t last = progress > writeStarted ? progress : writeStarted;
+    return GetTickCount64() - last >= milliseconds;
+}
+
+bool Server::OutputStalled(uint64_t milliseconds) {
+    MutexLock lock(mutex);
+    return Stalled(milliseconds);
+}
+
+void Server::AbortOutput() {
+    MutexLock lock(mutex);
+    outputFailed = true;
+    for (auto& record : calls) {
+        if (!record->done && !record->cancelled) {
+            Cancel(record.Get());
+        }
+    }
+    if (writing) {
+        CancelSynchronousIo(output.Handle());
+    }
+}
+
+void Server::Complete(CallRecord* call, bool delivered) {
+    if (!call) {
+        return;
+    }
+    call->delivered = delivered && !call->cancelled && !call->replaced;
+    if (baseContext.jobs) {
+        baseContext.jobs->ReleaseRequest(call->cancellation, !call->delivered);
+    }
+    call->done = true;
+    call->completion.Signal();
+}
+
+void Server::Send(const JsonValue& message, CallRecord* call) {
+    String line = message.SerializeWithin(options.maximumResponseBytes);
+    if (line.IsEmpty()) {
+        JsonValue failure = JsonValue::NewObject();
+        failure.SetText("jsonrpc", "2.0");
+        if (const JsonValue* id = message.Find("id")) {
+            failure.Set("id", *id);
+        }
+        JsonValue error = JsonValue::NewObject();
+        error.SetInteger("code", -32603);
+        error.SetText("message", "Response too large. Narrow the request.");
+        failure.Set("error", Move(error));
+        line = failure.SerializeWithin(options.maximumResponseBytes);
+        if (line.IsEmpty()) {
+            // Never enqueue an empty line, even if the error format changes.
+            MutexLock lock(mutex);
+            Complete(call, false);
+            return;
+        }
+        if (call) {
+            call->replaced = true;
+        }
+    }
+    Enqueue(Move(line), call, message.Find("id"));
+}
+
+bool Server::InUse(const JsonValue& identifier) {
+    MutexLock lock(mutex);
+    for (const auto& record : calls) {
+        if (!record->done && SameIdentifier(record->identifier, identifier)) {
+            return true;
+        }
+    }
+    for (const auto& reply : responses) {
+        if (SameIdentifier(reply.identifier, identifier)) {
+            return true;
+        }
+    }
+    return writing && SameIdentifier(writingId, identifier);
+}
+
+void Server::Enqueue(String line, CallRecord* call, const JsonValue* identifier) {
+    // A slow peer must not stall the reader or force unbounded buffering.
+    MutexLock lock(mutex);
+    if (call && call->cancelled) {
+        Complete(call, false);
+        return;
+    }
+    if (outputFailed || responses.Count() >= 256 || line.Length() > queueByteLimit - pendingBytes) {
+        outputFailed = true;
+        Complete(call, false);
+        return;
+    }
+    pendingBytes += line.Length();
+    responses.Push(Response{Move(line), call, identifier ? *identifier : JsonValue()});
+    ready.Signal();
+}
+
+void Server::RunOutput(void* context) {
+    Server& server = *static_cast<Server*>(context);
+    for (;;) {
+        server.ready.Wait(INFINITE);
+        Response next = {};
+        {
+            MutexLock lock(server.mutex);
+            if (server.responses.IsEmpty()) {
+                if (server.stopping) {
+                    return;
+                }
+                ResetEvent(server.ready.Handle());
+                continue;
+            }
+            next = Move(server.responses[0]);
+            server.responses.RemoveAt(0);
+            if (server.outputFailed || (next.call && next.call->cancelled)) {
+                server.pendingBytes -= next.line.Length();
+                server.Complete(next.call, false);
+                continue;
+            }
+            server.writing = true;
+            server.writingId = Move(next.identifier);
+            server.writeStarted = GetTickCount64();
+        }
+        server.sink.WriteLine(next.line);
+        MutexLock lock(server.mutex);
+        server.pendingBytes -= next.line.Length();
+        server.writing = false;
+        server.outputFailed = server.outputFailed || server.sink.HasFailed();
+        server.Complete(next.call, !server.outputFailed);
+    }
+}
+
 void Server::ProcessMessage(const String& line) {
+    if (OutputFailed()) {
+        return;
+    }
     RemoveFinishedCalls();
     String trimmed = line.Trim();
     if (trimmed.IsEmpty()) {
@@ -68,7 +230,7 @@ void Server::ProcessMessage(const String& line) {
 
     JsonValue message;
     JsonParseError parseError;
-    if (!ParseJson(trimmed, message, parseError)) {
+    if (!ParseJson(trimmed, message, parseError, requestLimits)) {
         WriteError(nullptr, -32700, "Parse error: " + parseError.message);
         return;
     }
@@ -80,6 +242,14 @@ void Server::ProcessMessage(const String& line) {
     const JsonValue* identifier = message.Find("id");
     const JsonValue* validIdentifier = nullptr;
     if (identifier != nullptr && (identifier->IsText() || identifier->IsInteger())) {
+        // Validate the encoded ID before dispatch. Even the fallback error
+        // has to echo it, and some characters expand when JSON-escaped.
+        const size_t room = options.maximumResponseBytes > errorEnvelopeBytes ?
+            options.maximumResponseBytes - errorEnvelopeBytes : 0;
+        if (identifier->SerializeWithin(room < identifierByteLimit ? room : identifierByteLimit).IsEmpty()) {
+            WriteError(nullptr, -32600, "Invalid request: id is too long");
+            return;
+        }
         validIdentifier = identifier;
     }
 
@@ -115,6 +285,10 @@ void Server::ProcessMessage(const String& line) {
         WriteError(nullptr, -32600, "Invalid request: id must be a string or an integer");
         return;
     }
+    if (InUse(*validIdentifier)) {
+        WriteError(validIdentifier, -32600, "Invalid request: id is already in use");
+        return;
+    }
     if (!objectParameters->IsObject()) {
         WriteError(validIdentifier, -32602, "Invalid params: params must be an object");
         return;
@@ -126,13 +300,39 @@ void Server::ReportOversizedMessage() {
     WriteError(nullptr, -32600, "Invalid request: the message is too long");
 }
 
+void Server::Cancel(CallRecord* call) {
+    call->cancelled = true;
+    call->cancellation.Signal();
+    // An in-flight write owns its record until WriteLine returns. A queued
+    // response can be discarded here, freeing both its byte budget and slot.
+    for (size_t i = 0; i < responses.Count(); ++i) {
+        if (responses[i].call == call) {
+            pendingBytes -= responses[i].line.Length();
+            responses.RemoveAt(i);
+            Complete(call, false);
+            return;
+        }
+    }
+    if (baseContext.jobs) {
+        baseContext.jobs->ReleaseRequest(call->cancellation, true);
+    }
+}
+
+void Server::EndInput() {
+    MutexLock lock(mutex);
+    for (auto& record : calls) {
+        if (!record->done && !record->resultReady) {
+            Cancel(record.Get());
+        }
+    }
+}
+
 void Server::CancelAll() {
     MutexLock lock(mutex);
     for (size_t i = 0; i < calls.Count(); ++i) {
         CallRecord* record = calls[i].Get();
         if (!record->done) {
-            record->cancelled = true;
-            record->cancellation.Signal();
+            Cancel(record);
         }
     }
 }
@@ -144,7 +344,7 @@ bool Server::WaitForIdle(uint32_t timeoutMilliseconds) {
         bool empty = false;
         {
             MutexLock lock(mutex);
-            empty = calls.IsEmpty();
+            empty = calls.IsEmpty() && responses.IsEmpty() && !writing;
         }
         if (empty) {
             return true;
@@ -158,24 +358,53 @@ bool Server::WaitForIdle(uint32_t timeoutMilliseconds) {
 
 void Server::RunCall(void* rawRecord) {
     CallRecord* record = static_cast<CallRecord*>(rawRecord);
-    ToolContext context = record->server->baseContext;
+    Server& server = *record->server;
+    ToolContext context = server.baseContext;
+    {
+        MutexLock lock(server.mutex);
+        // Cancellation can arrive between creating the worker and scheduling it.
+        if (record->cancelled || server.outputFailed || server.Stalled(30000) ||
+            (context.cancellation && context.cancellation->IsSignaled())) {
+            server.Complete(record, false);
+            return;
+        }
+    }
     context.cancellation = &record->cancellation;
+    OwnedPointer<UndeliveredAction> rollback;
+    context.onUndelivered = &rollback;
     ToolResult toolResult = record->tool->Execute(record->arguments, context);
+    bool drop = false;
+    {
+        MutexLock lock(server.mutex);
+        record->resultReady = true;
+        drop = record->cancelled || server.outputFailed;
+        if (drop) {
+            server.Complete(record, false);
+        }
+    }
+    if (drop) {
+        if (rollback) {
+            rollback->Run();
+        }
+        return;
+    }
     JsonValue result = toolResult.ToJson();
     record->server->FinishResult(result, record->modern);
 
     JsonValue response = JsonValue::NewObject();
     response.SetText("jsonrpc", "2.0");
     response.Set("id", record->identifier);
-    response.Set("result", result);
-    String line = response.Serialize();
-
-    Server* server = record->server;
-    MutexLock lock(server->mutex);
-    if (!record->cancelled) {
-        server->sink.WriteLine(line);
+    response.Set("result", Move(result));
+    record->server->Send(response, record);
+    if (rollback) {
+        // A blocked synchronous write still owns the CallRecord. Release
+        // the device on cancellation without waiting for that write to finish.
+        HANDLE events[] = {record->cancellation.Handle(), record->completion.Handle()};
+        const DWORD outcome = WaitForMultipleObjects(2, events, FALSE, INFINITE);
+        if (outcome != WAIT_OBJECT_0 + 1 || !record->delivered) {
+            rollback->Run();
+        }
     }
-    record->done = true;
 }
 
 void Server::HandleNotification(const String& method, const JsonValue& parameters) {
@@ -190,8 +419,7 @@ void Server::HandleNotification(const String& method, const JsonValue& parameter
     for (size_t i = 0; i < calls.Count(); ++i) {
         CallRecord* record = calls[i].Get();
         if (!record->done && SameIdentifier(record->identifier, *requestId)) {
-            record->cancelled = true;
-            record->cancellation.Signal();
+            Cancel(record);
         }
     }
 }
@@ -341,6 +569,9 @@ void Server::HandleToolCall(const JsonValue& identifier, const JsonValue& parame
     bool startFailed = false;
     {
         MutexLock lock(mutex);
+        if (outputFailed || Stalled(30000)) {
+            return;
+        }
         size_t activeCount = 0;
         for (size_t i = 0; i < calls.Count(); ++i) {
             CallRecord* record = calls[i].Get();
@@ -423,15 +654,13 @@ void Server::WriteError(const JsonValue* identifier, int code, const String& mes
 }
 
 void Server::WriteMessage(const JsonValue& message) {
-    String line = message.Serialize();
-    MutexLock lock(mutex);
-    sink.WriteLine(line);
+    Send(message, nullptr);
 }
 
 void Server::RemoveFinishedCalls() {
     MutexLock lock(mutex);
     for (size_t index = calls.Count(); index > 0; --index) {
-        if (calls[index - 1]->done) {
+        if (calls[index - 1]->done && calls[index - 1]->thread.Wait(0)) {
             calls.RemoveAt(index - 1);
         }
     }

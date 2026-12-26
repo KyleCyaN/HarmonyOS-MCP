@@ -25,6 +25,21 @@ void WriteAll(HANDLE outputHandle, const char* text) {
 
 }  // namespace
 
+TEST_CASE(LineReaderAllowsExactLimitWithCrLf) {
+    HANDLE input = nullptr;
+    HANDLE writer = nullptr;
+    REQUIRE(CreatePipe(&input, &writer, nullptr, 0));
+    WriteAll(writer, "abcd\r\nabcde\r\nabcd\nabcd\r");
+    CloseHandle(writer);
+    LineReader reader(input, 4);
+    String line;
+    CHECK(reader.ReadLine(line) == LineStatus::Line && line == "abcd");
+    CHECK(reader.ReadLine(line) == LineStatus::TooLong);
+    CHECK(reader.ReadLine(line) == LineStatus::Line && line == "abcd");
+    CHECK(reader.ReadLine(line) == LineStatus::TooLong);
+    CloseHandle(input);
+}
+
 TEST_CASE(LineReaderSplitsLines) {
     HANDLE readHandle = nullptr;
     HANDLE writeHandle = nullptr;
@@ -46,6 +61,36 @@ TEST_CASE(LineReaderSplitsLines) {
     CHECK(reader.ReadLine(line) == LineStatus::End);
 
     CloseHandle(readHandle);
+}
+
+TEST_CASE(LineReaderAbortedReadDiscardsPartialLine) {
+    struct Read {
+        LineReader* input;
+        String text;
+        LineStatus result = LineStatus::End;
+        static void Run(void* raw) {
+            Read& self = *static_cast<Read*>(raw);
+            self.result = self.input->ReadLine(self.text);
+        }
+    };
+    Read read{};
+    HANDLE input = nullptr;
+    HANDLE writer = nullptr;
+    REQUIRE(CreatePipe(&input, &writer, nullptr, 0));
+    WriteAll(writer, "first\n{\"method\":\"tools/call\"}");
+    LineReader reader(input);
+    read.input = &reader;
+    REQUIRE(reader.ReadLine(read.text) == LineStatus::Line);
+    Thread worker;
+    REQUIRE(worker.Start(Read::Run, &read));
+    for (int i = 0; i < 100 && !worker.Wait(5); ++i) {
+        CancelSynchronousIo(worker.Handle());
+    }
+    CloseHandle(writer);
+    worker.Join();
+    CloseHandle(input);
+    CHECK(read.result == LineStatus::Failed);
+    CHECK(read.text.IsEmpty());
 }
 
 TEST_CASE(LineReaderLongLine) {

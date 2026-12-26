@@ -24,7 +24,7 @@ const char* const i18nCheckSchemaText =
 constexpr int64_t defaultLimit = 200;
 
 const char* const issueKindNames[] = {
-    "missingTranslation", "missingInBase", "placeholderMismatch", "missingLanguage", "invalidFile", "hardcodedText", "fixedSide"};
+    "missingTranslation", "missingInBase", "missingBase", "placeholderMismatch", "missingLanguage", "invalidFile", "unavailableModule", "hardcodedText", "fixedSide"};
 
 JsonValue IssueToJson(const TranslationIssue& issue) {
     JsonValue item = JsonValue::NewObject();
@@ -76,7 +76,7 @@ public:
         if (languagesValue != nullptr && languagesValue->IsArray()) {
             for (size_t i = 0; i < languagesValue->Count(); ++i) {
                 const String text = languagesValue->ItemAt(i).AsText();
-                if (LanguageOf(text) != text) {
+                if (text.IsEmpty() || LanguageOf(text) != text) {
                     return ToolResult::Failure(String("The language is not valid: ") + text);
                 }
                 wantedLanguages.Push(text);
@@ -87,10 +87,17 @@ public:
         const size_t issueLimit = requestedLimit > 0 ? static_cast<size_t>(requestedLimit) : static_cast<size_t>(defaultLimit);
 
         Array<String> languagesFound;
-        const Array<TranslationIssue> issues = CheckTranslations(project, wantedLanguages, checkSources, languagesFound);
+        TranslationScan scan;
+        const Array<TranslationIssue> issues = CheckTranslations(project, wantedLanguages, checkSources, languagesFound, scan);
 
         JsonValue data = JsonValue::NewObject();
         data.SetText("project", project.directory);
+        bool complete = scan.skippedFiles == 0 && scan.skippedDirectories == 0 && scan.readErrors == 0;
+        data.SetInteger("scannedFiles", scan.scannedFiles);
+        data.SetInteger("skippedFiles", scan.skippedFiles);
+        data.SetInteger("skippedDirectories", scan.skippedDirectories);
+        data.SetInteger("readErrors", scan.readErrors);
+        data.SetBoolean("limitReached", scan.limitReached);
         data.Set("languages", TextArrayToJson(languagesFound));
         data.SetInteger("issueCount", static_cast<int64_t>(issues.Count()));
         JsonValue counts = JsonValue::NewObject();
@@ -103,9 +110,13 @@ public:
                 }
             }
             if (count > 0) {
+                if (kindName == "missingBase") {
+                    complete = false;
+                }
                 counts.SetInteger(kindName, count);
             }
         }
+        data.SetBoolean("scanComplete", complete);
         data.Set("counts", Move(counts));
         JsonValue issueList = JsonValue::NewArray();
         const size_t shownCount = issues.Count() < issueLimit ? issues.Count() : issueLimit;

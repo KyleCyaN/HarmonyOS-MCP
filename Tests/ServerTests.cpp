@@ -1,8 +1,10 @@
 #include "TestFramework.h"
 
 #include "Core/Thread.h"
+#include "Mcp/LineStream.h"
 #include "Mcp/Server.h"
 #include "Mcp/Tool.h"
+#include "Tools/ToolSupport.h"
 
 #include <windows.h>
 
@@ -106,6 +108,62 @@ private:
         JsonParseError parseError;
         ParseJson(String("{\"type\":\"object\",\"properties\":{}}"), schema, parseError);
         return schema;
+    }
+};
+
+class PendingJob : public JobTask {
+public:
+    explicit PendingJob(Event& started) : signal(started) {}
+    bool Run(const Event& cancellation, JobProgress&, JsonValue&) override {
+        signal.Signal();
+        cancellation.Wait(10000);
+        return false;
+    }
+private:
+    Event& signal;
+};
+
+class PendingTool : public WaitingTool {
+public:
+    Event started;
+    int64_t waitSeconds = 10;
+    ToolResult Execute(const JsonValue&, const ToolContext& context) override {
+        return StartJob(context, "pending", OwnedPointer<JobTask>(new PendingJob(started)), waitSeconds);
+    }
+};
+
+class BlockingSink : public MessageSink {
+public:
+    Event entered;
+    Event release;
+    bool fail = false;
+    bool HasFailed() const noexcept override { return fail; }
+    void WriteLine(const String&) override {
+        entered.Signal();
+        release.Wait(5000);
+    }
+};
+
+class RecordRollback final : public UndeliveredAction {
+public:
+    explicit RecordRollback(Event& signal) : rolledBack(signal) {}
+    void Run() override { rolledBack.Signal(); }
+private:
+    Event& rolledBack;
+};
+
+class ObservedTool final : public WaitingTool {
+public:
+    Event executed;
+    Event rolledBack;
+    ToolResult Execute(const JsonValue&, const ToolContext& context) override {
+        executed.Signal();
+        context.onUndelivered->Reset(new RecordRollback(rolledBack));
+        String value;
+        for (size_t i = 0; i < 65536; ++i) {
+            value.AppendCharacter('x');
+        }
+        return ToolResult::Success(value);
     }
 };
 
@@ -303,6 +361,148 @@ TEST_CASE(ServerToolCall) {
     CHECK_TEXT(result->GetText("resultType").Data(), "complete");
 }
 
+TEST_CASE(ServerLargeReplyDoesNotBreakOtherRequests) {
+    ServerOptions options;
+    options.maximumResponseBytes = 512;
+    CollectingSink sink;
+    ToolRegistry registry;
+    REQUIRE(registry.Add(OwnedPointer<Tool>(new EchoTool())));
+    Server server(options, registry, ToolContext{}, sink);
+    String value;
+    for (int i = 0; i < 1024; ++i) {
+        value.AppendCharacter('x');
+    }
+    const String extra = String(R"("name":"echo","arguments":{"text":")") + value + R"("},)";
+    server.ProcessMessage(ModernRequest("17", "tools/call", extra.Data()));
+    REQUIRE(sink.WaitForCount(1, 2000));
+    CHECK_INTEGER(sink.Take(0).GetInteger("id"), 17);
+    CHECK_INTEGER(ErrorCode(sink.Take(0)), -32603);
+    CHECK(!server.OutputFailed());
+    server.ProcessMessage(ModernRequest("18", "tools/call", R"("name":"echo","arguments":{"text":"ok"},)"));
+    REQUIRE(sink.WaitForCount(2, 2000));
+    CHECK(sink.Take(1).Find("result") != nullptr);
+    const JsonValue escaped = JsonValue::FromText("\n");
+    CHECK(escaped.SerializeWithin(3).IsEmpty());
+    CHECK(escaped.SerializeWithin(4) == escaped.Serialize());
+}
+
+TEST_CASE(ServerRejectsOversizedEscapedIdentifierBeforeDispatch) {
+    ServerOptions options;
+    options.maximumResponseBytes = 512;
+    CollectingSink sink;
+    ToolRegistry registry;
+    ObservedTool* observer = new ObservedTool();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(observer)));
+    Server server(options, registry, ToolContext{}, sink);
+    String id("\"");
+    for (unsigned i = 0; i < 100; ++i) {
+        id.AppendCharacter('\x7f');
+    }
+    id.AppendCharacter('"');
+    server.ProcessMessage(ModernRequest(id.Data(), "tools/call", R"("name":"waiting","arguments":{},)"));
+    REQUIRE(server.WaitForIdle(2000));
+    CHECK(!observer->executed.IsSignaled());
+    const JsonValue rejected = sink.Take(0);
+    CHECK_INTEGER(ErrorCode(rejected), -32600);
+    CHECK(rejected.Find("id") == nullptr);
+    CHECK(rejected.Serialize().Length() <= options.maximumResponseBytes);
+    server.ProcessMessage(ModernRequest("9", "tools/call", R"("name":"waiting","arguments":{},)"));
+    REQUIRE(server.WaitForIdle(2000));
+    CHECK(observer->executed.IsSignaled());
+    CHECK(observer->rolledBack.IsSignaled());
+    CHECK_INTEGER(ErrorCode(sink.Take(1)), -32603);
+    CHECK_INTEGER(sink.Take(1).GetInteger("id"), 9);
+    CHECK(!server.OutputFailed());
+}
+
+TEST_CASE(ServerRejectsMalformedCancellationAndWideRequests) {
+    Fixture fixture;
+    fixture.server->ProcessMessage(ModernRequest(R"("\ufffd")", "tools/call", R"("name":"waiting","arguments":{},)"));
+    fixture.server->ProcessMessage("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":\"\xff\"}}");
+    fixture.server->ProcessMessage(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\ud800"}})");
+    REQUIRE(fixture.sink.WaitForCount(2, 2000));
+    CHECK_INTEGER(ErrorCode(fixture.sink.Take(0)), -32700);
+    CHECK_INTEGER(ErrorCode(fixture.sink.Take(1)), -32700);
+    CHECK(!fixture.server->WaitForIdle(30));
+    fixture.server->ProcessMessage(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"\ufffd"}})");
+    REQUIRE(fixture.server->WaitForIdle(2000));
+    String wide("{");
+    for (int i = 0; i < 513; ++i) {
+        wide.Append(String::Format("%s\"key%d\":0", i == 0 ? "" : ",", i));
+    }
+    wide.Append("}");
+    fixture.server->ProcessMessage(wide);
+    String many("[0");
+    for (int i = 1; i < 65536; ++i) {
+        many.Append(",0");
+    }
+    many.Append("]");
+    fixture.server->ProcessMessage(many);
+    fixture.server->ProcessMessage(ModernRequest("2", "server/discover", ""));
+    REQUIRE(fixture.sink.WaitForCount(5, 3000));
+    CHECK_INTEGER(ErrorCode(fixture.sink.Take(2)), -32700);
+    CHECK_INTEGER(ErrorCode(fixture.sink.Take(3)), -32700);
+    CHECK_INTEGER(fixture.sink.Take(4).GetInteger("id"), 2);
+}
+
+TEST_CASE(ServerWorkerSkipsExecutionWhenAlreadyCancelled) {
+    ToolRegistry registry;
+    ObservedTool* observer = new ObservedTool();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(observer)));
+    CollectingSink sink;
+    Event cancelled;
+    cancelled.Signal();
+    ToolContext context;
+    context.cancellation = &cancelled;
+    Server server(ServerOptions{}, registry, context, sink);
+    server.ProcessMessage(ModernRequest("1", "tools/call", R"("name":"waiting","arguments":{},)"));
+    REQUIRE(server.WaitForIdle(2000));
+    CHECK(!observer->executed.IsSignaled());
+    CHECK_INTEGER(sink.Count(), 0);
+}
+
+TEST_CASE(ServerRollsBackWhileOwnPipeWriteIsBlocked) {
+    ToolRegistry registry;
+    ObservedTool* observer = new ObservedTool();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(observer)));
+    HANDLE read = nullptr;
+    HANDLE write = nullptr;
+    REQUIRE(CreatePipe(&read, &write, nullptr, 1024));
+    {
+        LineWriter sink(write);
+        Server server(ServerOptions{}, registry, ToolContext{}, sink);
+        server.ProcessMessage(ModernRequest("7", "tools/call", R"("name":"waiting","arguments":{},)"));
+        DWORD available = 0;
+        for (unsigned i = 0; i < 200 && available == 0; ++i) {
+            Sleep(5);
+            if (!PeekNamedPipe(read, nullptr, 0, nullptr, &available, nullptr)) {
+                break;
+            }
+        }
+        CHECK(available > 0);
+        server.ProcessMessage(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})");
+        CHECK(observer->rolledBack.Wait(1500));
+        CHECK(!server.WaitForIdle(20));
+        CloseHandle(read);
+        CHECK(server.WaitForIdle(2000));
+    }
+    CloseHandle(write);
+}
+
+TEST_CASE(ServerEofKeepsCompletedResponseInFlight) {
+    ToolRegistry registry;
+    ObservedTool* observer = new ObservedTool();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(observer)));
+    BlockingSink sink;
+    Server server(ServerOptions{}, registry, ToolContext{}, sink);
+    server.ProcessMessage(ModernRequest("8", "tools/call", R"("name":"waiting","arguments":{},)"));
+    REQUIRE(sink.entered.Wait(2000));
+    server.EndInput();
+    sink.release.Signal();
+    CHECK(server.WaitForIdle(2000));
+    CHECK(!observer->rolledBack.IsSignaled());
+}
+
 TEST_CASE(ServerInvalidArguments) {
     Fixture fixture;
     fixture.server->ProcessMessage(ModernRequest("1", "tools/call", "\"name\":\"echo\",\"arguments\":{},"));
@@ -336,6 +536,32 @@ TEST_CASE(ServerCancelSuppressesResponse) {
     CHECK_INTEGER(fixture.sink.Count(), 0);
 }
 
+TEST_CASE(ServerCancelStopsJobWhileAnotherResponseIsBlocked) {
+    ToolRegistry registry;
+    PendingTool* pending = new PendingTool();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(pending)));
+    REQUIRE(registry.Add(OwnedPointer<Tool>(new EchoTool())));
+    JobManager jobs;
+    ToolContext context;
+    context.jobs = &jobs;
+    BlockingSink sink;
+    ServerOptions options;
+    Server server(options, registry, context, sink);
+    server.ProcessMessage(ModernRequest("5", "tools/call", "\"name\":\"waiting\",\"arguments\":{},"));
+    REQUIRE(pending->started.Wait(2000));
+    server.ProcessMessage(ModernRequest("6", "tools/call", "\"name\":\"echo\",\"arguments\":{\"text\":\"one\"},"));
+    REQUIRE(sink.entered.Wait(2000));
+    const uint64_t start = GetTickCount64();
+    server.ProcessMessage(R"json({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}})json");
+    CHECK(jobs.WaitForFinish("job-1", 2000, nullptr));
+    JobSnapshot snapshot;
+    REQUIRE(jobs.Snapshot("job-1", snapshot));
+    CHECK(snapshot.state == JobState::Cancelled);
+    CHECK(GetTickCount64() - start < 3000);
+    sink.release.Signal();
+    CHECK(server.WaitForIdle(2000));
+}
+
 TEST_CASE(ServerCallLimit) {
     Fixture fixture;
     fixture.server->ProcessMessage(ModernRequest("1", "tools/call", "\"name\":\"waiting\",\"arguments\":{},"));
@@ -353,6 +579,80 @@ TEST_CASE(ServerCallLimit) {
 
     fixture.server->CancelAll();
     CHECK(fixture.server->WaitForIdle(5000));
+}
+
+TEST_CASE(ServerRejectsActiveIdBeforeInitializeAndArgumentValidation) {
+    class TrackedEcho final : public EchoTool {
+    public:
+        Event executed;
+        ToolResult Execute(const JsonValue& arguments, const ToolContext& context) override {
+            executed.Signal();
+            return EchoTool::Execute(arguments, context);
+        }
+    };
+    ToolRegistry registry;
+    PendingTool* pending = new PendingTool();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(pending)));
+    TrackedEcho* echo = new TrackedEcho();
+    REQUIRE(registry.Add(OwnedPointer<Tool>(echo)));
+    JobManager jobs;
+    ToolContext context;
+    context.jobs = &jobs;
+    CollectingSink sink;
+    Server server(ServerOptions{}, registry, context, sink);
+    server.ProcessMessage(ModernRequest("7", "tools/call", R"("name":"waiting","arguments":{},)"));
+    REQUIRE(pending->started.Wait(2000));
+
+    server.ProcessMessage(R"({"jsonrpc":"2.0","id":7,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})");
+    server.ProcessMessage(ModernRequest("7", "tools/call", R"("name":"echo","arguments":{},)"));
+    // A successful initialize would have enabled a legacy ping without _meta.
+    server.ProcessMessage(R"({"jsonrpc":"2.0","id":8,"method":"ping"})");
+    REQUIRE(sink.WaitForCount(3, 2000));
+    CHECK_INTEGER(ErrorCode(sink.Take(0)), -32600);
+    CHECK_INTEGER(ErrorCode(sink.Take(1)), -32600);
+    CHECK_INTEGER(sink.Take(2).GetInteger("id"), 8);
+    CHECK_INTEGER(ErrorCode(sink.Take(2)), -32602);
+    CHECK(!jobs.WaitForFinish("job-1", 0, nullptr));
+    server.ProcessMessage(R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":7}})");
+    CHECK(server.WaitForIdle(2000));
+    CHECK(jobs.WaitForFinish("job-1", 2000, nullptr));
+    CHECK(!echo->executed.IsSignaled());
+    CHECK_INTEGER(sink.Count(), 3);
+}
+
+TEST_CASE(ServerKeepsJobCancellableUntilDelivery) {
+    for (int mode = 0; mode < 3; ++mode) {
+        ToolRegistry registry;
+        PendingTool* pending = new PendingTool();
+        pending->waitSeconds = 0;
+        REQUIRE(registry.Add(OwnedPointer<Tool>(pending)));
+        JobManager jobs;
+        ToolContext context;
+        context.jobs = &jobs;
+        BlockingSink sink;
+        sink.fail = mode == 1;
+        ServerOptions options;
+        Server server(options, registry, context, sink);
+        server.ProcessMessage(ModernRequest("5", "tools/call", R"("name":"waiting","arguments":{},)"));
+        REQUIRE(pending->started.Wait(2000));
+        REQUIRE(sink.entered.Wait(2000));
+        const char* cancel = R"({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":5}})";
+        if (mode == 0) {
+            server.ProcessMessage(cancel);
+            CHECK(jobs.WaitForFinish("job-1", 1500, nullptr));
+        }
+        sink.release.Signal();
+        REQUIRE(server.WaitForIdle(2000));
+        if (mode == 2) {
+            server.ProcessMessage(cancel);
+            CHECK(!jobs.WaitForFinish("job-1", 30, nullptr));
+            jobs.CancelAll();
+        }
+        CHECK(jobs.WaitForFinish("job-1", 1500, nullptr));
+        JobSnapshot snapshot;
+        REQUIRE(jobs.Snapshot("job-1", snapshot));
+        CHECK(snapshot.state == JobState::Cancelled);
+    }
 }
 
 TEST_CASE(ServerMalformedInput) {

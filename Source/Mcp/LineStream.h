@@ -6,7 +6,7 @@
 
 namespace HarmonyMcp {
 
-enum class LineStatus { Line, TooLong, End };
+enum class LineStatus { Line, TooLong, End, Failed };
 
 class LineReader {
 public:
@@ -22,17 +22,19 @@ private:
     size_t bufferPosition;
     size_t bufferLength;
     bool ended;
+    bool failed = false;
 };
 
 class LineWriter : public MessageSink {
 public:
     explicit LineWriter(void* outputHandle);
     void WriteLine(const String& line) override;
-    bool HasFailed() const noexcept;
+    bool HasFailed() const noexcept override;
+    uint64_t LastProgress() const noexcept override;
 private:
     void* handle;
-    mutable Mutex mutex;
-    bool failed;
+    alignas(8) mutable volatile int64_t lastProgress = 0;
+    Event failed;
 };
 
 }  // namespace HarmonyMcp

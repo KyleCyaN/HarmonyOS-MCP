@@ -60,13 +60,20 @@ struct CaptureChoice {                  // at most one of the three; none: the w
 };
 
 bool HasSize(const UiArea& area) noexcept;                                     // right > left and bottom > top
+// Only passive compositor layers can be ignored when checking for overlapping windows.
+bool IsSceneBoardSurface(const WindowEntry& entry);
 // Nodes in document order, every parent before its children. The nameless node around all windows is left out.
 bool ParseUiTree(const String& jsonText, Array<UiNode>& nodes, String& problem);
+class JsonValue;
+bool HasEmptyUiArgument(const JsonValue& arguments);
 bool HasCondition(const UiSelector& selector) noexcept;                        // at least one member is not empty
 Array<size_t> FindNodes(const Array<UiNode>& nodes, const UiSelector& selector);   // indexes of matching nodes that have a size
 String DescribeEmptyTree(const String& bundleName, int64_t windowId);          // reason for a tree without nodes, a text for the user
 String DescribeNode(const UiNode& node);                                       // Button "Add" id=add [1501,1063][1619,1139] clickable
-Array<WindowEntry> ParseWindowList(const String& windowText, const String& processText);
+// In strict mode, passing countMatches permits positive evidence from valid rows
+// when the total is missing or includes unlisted sessions. Never infer absence then.
+Array<WindowEntry> ParseWindowList(const String& windowText, const String& processText, bool requireComplete = false,
+                                  bool* countMatches = nullptr);
 String UiTreeLockName(const String& deviceSerial);                             // SystemLock that is held while a device exports its control tree
 
 class UiInspector {
@@ -76,9 +83,16 @@ public:
     // Exports of one device take turns, because the device fails when they overlap.
     bool ReadTree(const String& bundleName, int64_t windowId, Array<UiNode>& nodes, String& problem) const;
     // Waits at most turnMilliseconds for its turn. busy: the turn did not come in time, a later call may succeed.
-    bool ReadTreeWithin(const String& bundleName, int64_t windowId, uint32_t turnMilliseconds, Array<UiNode>& nodes, String& problem, bool& busy) const;
+    // deadline is an optional GetTickCount64 deadline for the entire export, separate from lock waiting.
+    bool ReadTreeWithin(const String& bundleName, int64_t windowId, uint32_t turnMilliseconds, Array<UiNode>& nodes,
+                        String& problem, bool& busy, uint64_t deadline = 0) const;
     bool ReadWindows(Array<WindowEntry>& windows, String& problem) const;
-    bool Capture(const CaptureChoice& choice, ImageResult& result, String& problem) const;
+    // An absolute GetTickCount64 deadline. Zero keeps the usual single-query timeout.
+    // A hidden-state assertion cannot rely on a partially parsed window list.
+    bool ReadWindowsWithin(Array<WindowEntry>& windows, String& problem, uint64_t deadline, bool requireComplete = false,
+                           bool* countMatches = nullptr, bool* deadlineReached = nullptr) const;
+    bool Capture(const CaptureChoice& choice, ImageResult& result, String& problem, uint32_t snapshotTimeoutMs = 30000,
+                 bool* captureTimedOut = nullptr) const;
 private:
     const HdcClient& client;
     String serial;

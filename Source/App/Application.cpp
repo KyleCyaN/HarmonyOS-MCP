@@ -22,6 +22,8 @@
 #include "Tools/TranslationTools.h"
 #include "Tools/UiActionTool.h"
 #include "Tools/UiTools.h"
+#include "Tools/WindowTools.h"
+#include "Tools/ToolSupport.h"
 
 #include <windows.h>
 
@@ -29,7 +31,31 @@ namespace HarmonyMcp {
 
 namespace {
 
-constexpr uint32_t shutdownMilliseconds = 5000;
+struct InputLoop {
+    Server& server;
+    void* handle;
+
+    static void Run(void* context) {
+        auto& loop = *static_cast<InputLoop*>(context);
+        LineReader reader(loop.handle);
+        while (!loop.server.OutputFailed()) {
+            String line;
+            const LineStatus status = reader.ReadLine(line);
+            if (status == LineStatus::Failed) {
+                loop.server.AbortOutput();
+                return;
+            }
+            if (status == LineStatus::End || loop.server.OutputFailed()) {
+                return;
+            }
+            if (status == LineStatus::TooLong) {
+                loop.server.ReportOversizedMessage();
+            } else {
+                loop.server.ProcessMessage(line);
+            }
+        }
+    }
+};
 
 const char* const instructionsText =
     "Tools for HarmonyOS app development on this computer: environment, emulators, devices, builds, apps, UI automation and logs. "
@@ -94,19 +120,19 @@ String HelpText() {
 bool RegisterTools(ToolRegistry& registry) {
     return registry.Add(CreateEnvironmentDoctorTool())
         && registry.Add(CreateJobStatusTool())
-        && registry.Add(CreateEmulatorListTool())
-        && registry.Add(CreateEmulatorCreateTool())
+        && registry.Add(WithBackgroundWait(CreateEmulatorListTool))
+        && registry.Add(WithBackgroundWait(CreateEmulatorCreateTool))
         && registry.Add(CreateEmulatorStartTool())
-        && registry.Add(CreateEmulatorStopTool())
-        && registry.Add(CreateEmulatorDeleteTool())
+        && registry.Add(WithBackgroundWait(CreateEmulatorStopTool))
+        && registry.Add(WithBackgroundWait(CreateEmulatorDeleteTool))
         && registry.Add(CreateEmulatorImageInstallTool())
-        && registry.Add(CreateEmulatorSimulateTool())
-        && registry.Add(CreateDeviceListTool())
-        && registry.Add(CreateDeviceConnectTool())
-        && registry.Add(CreateDeviceInfoTool())
-        && registry.Add(CreateDeviceFileTool())
+        && registry.Add(WithBackgroundWait(CreateEmulatorSimulateTool))
+        && registry.Add(WithBackgroundWait(CreateDeviceListTool))
+        && registry.Add(WithBackgroundWait(CreateDeviceConnectTool))
+        && registry.Add(WithBackgroundWait(CreateDeviceInfoTool))
+        && registry.Add(WithBackgroundWait(CreateDeviceFileTool))
         && registry.Add(CreateDeviceForwardTool())
-        && registry.Add(CreateDeviceShellTool())
+        && registry.Add(WithBackgroundWait(CreateDeviceShellTool))
         && registry.Add(CreateProjectCreateTool())
         && registry.Add(CreateProjectInfoTool())
         && registry.Add(CreateProjectDependenciesTool())
@@ -114,15 +140,16 @@ bool RegisterTools(ToolRegistry& registry) {
         && registry.Add(CreateProjectCleanTool())
         && registry.Add(CreateProjectLintTool())
         && registry.Add(CreateAppRunTool())
-        && registry.Add(CreateAppInstallTool())
-        && registry.Add(CreateAppUninstallTool())
-        && registry.Add(CreateAppLaunchTool())
-        && registry.Add(CreateAppStopTool())
-        && registry.Add(CreateAppInfoTool())
+        && registry.Add(WithBackgroundWait(CreateAppInstallTool))
+        && registry.Add(WithBackgroundWait(CreateAppUninstallTool))
+        && registry.Add(WithBackgroundWait(CreateAppLaunchTool))
+        && registry.Add(WithBackgroundWait(CreateAppStopTool))
+        && registry.Add(WithBackgroundWait(CreateAppInfoTool))
         && registry.Add(CreateUiTreeTool())
         && registry.Add(CreateUiScreenshotTool())
-        && registry.Add(CreateUiActionTool())
+        && registry.Add(WithBackgroundWait(CreateUiActionTool))
         && registry.Add(CreateUiWaitTool())
+        && RegisterWindowTools(registry)
         && registry.Add(CreateLogReadTool())
         && registry.Add(CreateCrashReadTool())
         && registry.Add(CreatePerfSnapshotTool())
@@ -150,33 +177,53 @@ int RunApplication(const Configuration& configuration, void* inputHandle, void* 
     serverOptions.version = HARMONY_MCP_VERSION;
     serverOptions.instructions = instructionsText;
     Server server(serverOptions, registry, context, writer);
-    LineReader reader(inputHandle);
-
-    for (;;) {
-        String line;
-        const LineStatus status = reader.ReadLine(line);
-        if (status == LineStatus::End) {
-            break;
-        }
-        if (status == LineStatus::TooLong) {
-            server.ReportOversizedMessage();
-        } else {
-            server.ProcessMessage(line);
-        }
-        if (writer.HasFailed()) {
-            break;
+    InputLoop loop{server, inputHandle};
+    Thread input;
+    if (!input.Start(InputLoop::Run, &loop)) {
+        return 1;
+    }
+    while (!input.Wait(100)) {
+        if (server.OutputFailed()) {
+            server.AbortOutput();
+            CancelSynchronousIo(input.Handle());
         }
     }
 
-    server.CancelAll();
-    bool finished = server.WaitForIdle(shutdownMilliseconds);
-    jobs.CancelAll();
-    finished = WaitForJobs(jobs, shutdownMilliseconds) && finished;
-    if (!finished) {
+    const uint64_t shutdown = GetTickCount64();
+    if (!DrainSession(server, jobs, shutdown)) {
         // A tool hangs and the destructors would wait for it forever.
-        TerminateProcess(GetCurrentProcess(), 0);
+        TerminateProcess(GetCurrentProcess(), 1);
+        return 1;
     }
-    return 0;
+    const uint64_t deadline = shutdown + shutdownBudgetMilliseconds;
+    const uint64_t releaseLimit = GetTickCount64() + 2000;
+    registry.EndSession(configuration, releaseLimit < deadline ? releaseLimit : deadline);
+    return server.OutputFailed() ? 1 : 0;
+}
+
+bool DrainSession(Server& server, JobManager& jobs, uint64_t start) {
+    if (server.OutputFailed()) {
+        server.CancelAll();
+    } else {
+        server.EndInput();
+    }
+    jobs.CancelAll();
+    // Workers and jobs clean up concurrently. Share one deadline and keep
+    // draining replies which were already ready when stdin reached EOF.
+    bool finished = false;
+    while (!(finished = server.WaitForIdle(50))) {
+        const uint64_t elapsed = GetTickCount64() - start;
+        if (server.OutputFailed() || (elapsed >= 1500 && server.OutputStalled(1500)) || elapsed >= shutdownBudgetMilliseconds) {
+            server.AbortOutput();
+        }
+        if (elapsed >= shutdownBudgetMilliseconds) {
+            break;
+        }
+    }
+    const uint64_t elapsed = GetTickCount64() - start;
+    const uint32_t remaining = elapsed >= shutdownBudgetMilliseconds ? 0 :
+        static_cast<uint32_t>(shutdownBudgetMilliseconds - elapsed);
+    return WaitForJobs(jobs, remaining) && finished;
 }
 
 }  // namespace HarmonyMcp

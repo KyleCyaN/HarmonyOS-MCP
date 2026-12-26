@@ -134,6 +134,77 @@ TEST_CASE(EmulatorDeleteTool) {
     CHECK(DataOf(confirmedResult).GetBoolean("deleted"));
 }
 
+TEST_CASE(EmulatorImageInstallChecksOutputAndSoftwareVersion) {
+    FakeDeveco fake("EmulatorImageInstallChecksOutputAndSoftwareVersion");
+    REQUIRE(fake.IsReady());
+    JobManager jobs;
+    JsonValue rules = JsonValue::NewArray();
+    AddRule(rules, "-install", "Currently, this capability is available only in the Chinese mainland.", 1);
+    JsonValue refusal = JsonValue::NewObject();
+    refusal.SetText("match", "-install");
+    refusal.SetText("errorOutput", "Currently, this capability is available only in the Chinese mainland.");
+    refusal.SetInteger("uses", 1);
+    rules.Push(refusal);
+    JsonValue warning = JsonValue::NewObject();
+    warning.SetText("match", "-install");
+    warning.SetText("errorOutput", "qt.network.monitor: Could not get the INetworkConnection instance for the adapter GUID.");
+    rules.Push(warning);
+    AddRule(rules, "-imageList", oneImage, 0);
+    fake.SetEmulatorRules(rules.Serialize().Data());
+    const char* args = R"json({"deviceType":"2in1","osVersion":"7.0.0.130","confirm":true,"waitSeconds":20})json";
+    const ToolResult denied = CallTool(CreateEmulatorImageInstallTool(), args, &fake.Settings(), &jobs);
+    REQUIRE(denied.IsError());
+    const JsonValue failure = DataOf(denied);
+    REQUIRE(failure.Find("result"));
+    CHECK_TEXT(failure.Find("result")->GetText("reason").Data(), "regionUnavailable");
+    const ToolResult refused = CallTool(CreateEmulatorImageInstallTool(), args, &fake.Settings(), &jobs);
+    REQUIRE(refused.IsError());
+    const JsonValue refusalData = DataOf(refused);
+    REQUIRE(refusalData.Find("result"));
+    CHECK_TEXT(refusalData.Find("result")->GetText("reason").Data(), "regionUnavailable");
+    const ToolResult success = CallTool(CreateEmulatorImageInstallTool(), args, &fake.Settings(), &jobs);
+    REQUIRE(!success.IsError());
+    const JsonValue data = DataOf(success);
+    REQUIRE(data.Find("result"));
+    CHECK_TEXT(data.Find("result")->GetText("osVersion").Data(), "HarmonyOS 7.0.0(26.0.1)");
+}
+
+TEST_CASE(EmulatorImageInstallReservesStoreAcrossVersionAliases) {
+    FakeDeveco fake("EmulatorImageInstallReservesStoreAcrossVersionAliases");
+    REQUIRE(fake.IsReady());
+    CHECK(CreateEmulatorImageInstallTool()->Describe().destructive);
+    CHECK(!CreateEmulatorImageInstallTool()->Describe().idempotent);
+    JsonValue rules = JsonValue::NewArray();
+    JsonValue install = JsonValue::NewObject();
+    install.SetText("match", "-install");
+    install.SetInteger("delayMilliseconds", 1800);
+    rules.Push(install);
+    AddRule(rules, "-imageList", oneImage, 0);
+    fake.SetEmulatorRules(rules.Serialize().Data());
+    JobManager jobs;
+    const ToolResult first = CallTool(CreateEmulatorImageInstallTool(),
+        R"json({"deviceType":"2in1","osVersion":"HarmonyOS 7.0.0(26.0.1)","confirm":true,"waitSeconds":0})json",
+        &fake.Settings(), &jobs);
+    REQUIRE(!first.IsError());
+    Event pause;
+    for (int i = 0; i < 100 && fake.EmulatorCalls().Count() == 0; ++i) {
+        (void)pause.Wait(20);
+    }
+    REQUIRE(fake.EmulatorCalls().Count() == 1);
+    const ToolResult second = CallTool(CreateEmulatorImageInstallTool(),
+        R"json({"deviceType":"2in1","osVersion":"7.0.0.130","confirm":true})json", &fake.Settings(), &jobs);
+    CHECK(second.IsError());
+    CHECK(TextOf(second).Contains("Cannot reserve the emulator image"));
+    const ToolResult create = CallTool(CreateEmulatorCreateTool(),
+        R"json({"name":"Another","deviceType":"2in1"})json", &fake.Settings(), &jobs);
+    CHECK(create.IsError());
+    CHECK(TextOf(create).Contains("Cannot reserve the emulator image"));
+    JobSnapshot finalSnapshot;
+    REQUIRE(jobs.Snapshot(DataOf(first).GetText("jobId"), finalSnapshot, 10000));
+    CHECK(finalSnapshot.state == JobState::Succeeded);
+    CHECK_INTEGER(fake.EmulatorCalls().Count(), 2);
+}
+
 TEST_CASE(EmulatorImageInstallTool) {
     FakeDeveco fake("EmulatorImageInstallTool");
     REQUIRE(fake.IsReady());

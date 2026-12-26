@@ -10,15 +10,21 @@ struct JobManager::JobRecord {
     String title;
     OwnedPointer<JobTask> task;
     JobProgress progress;
-    JsonValue result;                 // this and the following five members are guarded by JobManager::mutex
+    JsonValue result;                 // result through pendingRequest are guarded by JobManager::mutex
     JobState state = JobState::Running;
     uint64_t startTick = 0;
     uint64_t endTick = 0;
+    uint64_t completionOrder = 0;     // several jobs can finish in one clock tick
     size_t waiterCount = 0;
     bool cancelRequested = false;
+    const Event* pendingRequest = nullptr; // identity only, guarded by mutex
     Event cancellation;
     Event finished;
     Thread thread;                    // last member: destroyed (joined) first
+
+    bool CanEvict() const {
+        return state != JobState::Running && pendingRequest == nullptr && waiterCount == 0;
+    }
 };
 
 const char* JobStateName(JobState state) noexcept {
@@ -40,13 +46,23 @@ void JobProgress::Report(const String& text) {
     latest = text;
 }
 
+void JobProgress::SetJpeg(String base64) {
+    MutexLock lock(mutex);
+    jpeg = Move(base64);
+}
+
+String JobProgress::Jpeg() const {
+    MutexLock lock(mutex);
+    return jpeg;
+}
+
 String JobProgress::Latest() const {
     MutexLock lock(mutex);
     return latest;
 }
 
-JobManager::JobManager(size_t finishedJobLimit)
-    : finishedLimit(finishedJobLimit), nextNumber(1), shuttingDown(false) {
+JobManager::JobManager(size_t finishedJobLimit, size_t runningJobLimit)
+    : finishedLimit(finishedJobLimit), runningLimit(runningJobLimit), nextNumber(1), shuttingDown(false) {
 }
 
 JobManager::~JobManager() {
@@ -65,17 +81,24 @@ JobManager::~JobManager() {
     records.Clear();
 }
 
-String JobManager::Start(const String& title, OwnedPointer<JobTask> task) {
+String JobManager::Start(const String& title, OwnedPointer<JobTask> task, const Event* request) {
     if (!task) {
         return String();
     }
     MutexLock lock(mutex);
-    if (shuttingDown) {
+    size_t running = 0;
+    for (const auto& existing : records) {
+        if (existing->state == JobState::Running) {
+            ++running;
+        }
+    }
+    if (shuttingDown || running >= runningLimit || (request != nullptr && request->IsSignaled())) {
         return String();
     }
     RemoveOldJobs();
     JobRecord* record = new JobRecord();
     record->manager = this;
+    record->pendingRequest = request;
     record->identifier = String("job-") + String::FromInteger(static_cast<int64_t>(nextNumber));
     record->title = title;
     record->task = Move(task);
@@ -90,14 +113,29 @@ String JobManager::Start(const String& title, OwnedPointer<JobTask> task) {
     return identifier;
 }
 
+void JobManager::ReleaseRequest(const Event& request, bool cancel) {
+    MutexLock lock(mutex);
+    for (const auto& item : records) {
+        if (item->pendingRequest == &request) {
+            item->pendingRequest = nullptr;
+            if (cancel && item->state == JobState::Running) {
+                item->cancelRequested = true;
+                item->cancellation.Signal();
+            }
+        }
+    }
+}
+
 void JobManager::RunJob(void* rawRecord) {
     JobRecord* record = static_cast<JobRecord*>(rawRecord);
     JsonValue result;
-    const bool succeeded = record->task->Run(record->cancellation, record->progress, result);
+    const bool succeeded = !record->cancellation.IsSignaled() && record->task->Run(record->cancellation, record->progress, result);
+    record->task.Reset();
     {
         MutexLock lock(record->manager->mutex);
         record->result = Move(result);
         record->endTick = GetTickCount64();
+        record->completionOrder = record->manager->nextCompletion++;
         if (succeeded) {
             record->state = JobState::Succeeded;
         } else if (record->cancelRequested) {
@@ -118,12 +156,15 @@ JobManager::JobRecord* JobManager::FindRecord(const String& identifier) const no
     return nullptr;
 }
 
-void JobManager::FillSnapshot(const JobRecord& record, JobSnapshot& snapshot) {
+void JobManager::FillSnapshot(const JobRecord& record, JobSnapshot& snapshot, bool includeResult) {
     snapshot.identifier = record.identifier;
     snapshot.title = record.title;
     snapshot.state = record.state;
     snapshot.progress = record.progress.Latest();
-    snapshot.result = record.result;
+    if (includeResult) {
+        snapshot.result = record.result;
+        snapshot.jpeg = record.state == JobState::Succeeded ? record.progress.Jpeg() : String();
+    }
     if (record.state == JobState::Running) {
         snapshot.elapsedMilliseconds = GetTickCount64() - record.startTick;
     } else {
@@ -131,14 +172,16 @@ void JobManager::FillSnapshot(const JobRecord& record, JobSnapshot& snapshot) {
     }
 }
 
-bool JobManager::Snapshot(const String& identifier, JobSnapshot& snapshot) const {
-    MutexLock lock(mutex);
-    const JobRecord* record = FindRecord(identifier);
-    if (record == nullptr) {
-        return false;
-    }
-    FillSnapshot(*record, snapshot);
-    return true;
+bool JobManager::Snapshot(const String& identifier, JobSnapshot& snapshot, uint32_t timeoutMilliseconds,
+                          const Event* cancellation) const {
+    return WaitForRecord(identifier, timeoutMilliseconds, cancellation, &snapshot, false) != WaitOutcome::Unknown;
+}
+
+bool JobManager::CancelAndSnapshot(const String& identifier, JobSnapshot& snapshot, bool& wasRunning,
+                                   uint32_t timeoutMilliseconds, const Event* cancellation) {
+    const WaitOutcome outcome = WaitForRecord(identifier, timeoutMilliseconds, cancellation, &snapshot, true);
+    wasRunning = outcome == WaitOutcome::Finished || outcome == WaitOutcome::Interrupted;
+    return outcome != WaitOutcome::Unknown && outcome != WaitOutcome::Withdrawn;
 }
 
 Array<JobSnapshot> JobManager::List() const {
@@ -147,7 +190,7 @@ Array<JobSnapshot> JobManager::List() const {
     snapshots.Reserve(records.Count());
     for (size_t i = 0; i < records.Count(); ++i) {
         JobSnapshot snapshot;
-        FillSnapshot(*records[i], snapshot);
+        FillSnapshot(*records[i], snapshot, false);
         snapshots.Push(Move(snapshot));
     }
     return snapshots;
@@ -176,43 +219,56 @@ void JobManager::CancelAll() {
 }
 
 bool JobManager::WaitForFinish(const String& identifier, uint32_t timeoutMilliseconds, const Event* cancellation) const {
-    HANDLE finishedHandle = nullptr;
-    HANDLE handles[2];
-    DWORD handleCount = 0;
+    const WaitOutcome outcome = WaitForRecord(identifier, timeoutMilliseconds, cancellation, nullptr, false);
+    return outcome == WaitOutcome::AlreadyFinished || outcome == WaitOutcome::Finished;
+}
+
+JobManager::WaitOutcome JobManager::WaitForRecord(const String& identifier, uint32_t timeoutMilliseconds, const Event* cancellation,
+                                                  JobSnapshot* snapshot, bool cancelJob) const {
+    JobRecord* record = nullptr;
     {
         MutexLock lock(mutex);
-        JobRecord* record = FindRecord(identifier);
+        record = FindRecord(identifier);
         if (record == nullptr) {
-            return false;
+            return WaitOutcome::Unknown;
         }
-        if (record->state != JobState::Running) {
-            return true;
+        const bool running = record->state == JobState::Running;
+        if (cancelJob && cancellation && cancellation->IsSignaled()) {
+            return WaitOutcome::Withdrawn;
+        }
+        if (running && cancelJob) {
+            record->cancelRequested = true;
+            record->cancellation.Signal();
+        }
+        if (!running || timeoutMilliseconds == 0) {
+            if (snapshot != nullptr) {
+                FillSnapshot(*record, *snapshot, true);
+            }
+            return running ? WaitOutcome::Interrupted : WaitOutcome::AlreadyFinished;
         }
         ++record->waiterCount;
-        finishedHandle = static_cast<HANDLE>(record->finished.Handle());
     }
-    handles[handleCount] = finishedHandle;
-    ++handleCount;
+    // waiterCount keeps the record and its event alive until the result is copied.
+    HANDLE handles[2] = {static_cast<HANDLE>(record->finished.Handle()), nullptr};
+    DWORD handleCount = 1;
     if (cancellation != nullptr) {
         handles[handleCount] = static_cast<HANDLE>(cancellation->Handle());
         ++handleCount;
     }
     const DWORD waitResult = WaitForMultipleObjects(handleCount, handles, FALSE, timeoutMilliseconds);
-    const bool finished = waitResult == WAIT_OBJECT_0;
-    {
-        MutexLock lock(mutex);
-        JobRecord* record = FindRecord(identifier);
-        if (record != nullptr) {
-            --record->waiterCount;
-        }
+    MutexLock lock(mutex);
+    if (snapshot != nullptr) {
+        FillSnapshot(*record, *snapshot, true);
     }
-    return finished;
+    --record->waiterCount;
+    return waitResult == WAIT_OBJECT_0 ? WaitOutcome::Finished : WaitOutcome::Interrupted;
 }
 
 void JobManager::RemoveOldJobs() {
     size_t finishedCount = 0;
     for (size_t i = 0; i < records.Count(); ++i) {
-        if (records[i]->state != JobState::Running) {
+        const JobRecord* record = records[i].Get();
+        if (record->CanEvict()) {
             ++finishedCount;
         }
     }
@@ -221,9 +277,8 @@ void JobManager::RemoveOldJobs() {
         size_t victimIndex = recordCount;
         for (size_t i = 0; i < recordCount; ++i) {
             const JobRecord* record = records[i].Get();
-            if (record->state != JobState::Running && record->waiterCount == 0) {
+            if (record->CanEvict() && (victimIndex == recordCount || record->completionOrder < records[victimIndex]->completionOrder)) {
                 victimIndex = i;
-                break;
             }
         }
         if (victimIndex == recordCount) {

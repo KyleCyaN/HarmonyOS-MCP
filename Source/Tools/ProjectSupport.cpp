@@ -2,15 +2,35 @@
 
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
-#include "Core/Process.h"
 
 namespace HarmonyMcp {
+
+namespace {
+
+// ohpm --all and hvigor clean can touch every declared module. A module
+// directory alone does not establish where its direct outputs will go.
+bool CheckBuildPaths(const Configuration& configuration, const String& directory, String& problem) {
+    const char* const names[] = {"build", "oh-package.json5", "oh-package-lock.json5", "oh_modules"};
+    for (const char* name : names) {
+        const String path = JoinPath(directory, name);
+        String actual;
+        if (!configuration.CheckWritePath(path, actual, problem) || !SamePath(actual, path)) {
+            if (problem.IsEmpty()) {
+                problem = String("A project path was redirected: ") + path;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace
 
 bool OpenProject(const JsonValue& arguments, const Configuration& configuration, bool writable, ProjectModel& project, String& problem) {
     project = ProjectModel();
     problem.Clear();
     String path = arguments.GetText(String("project"));
-    if (path.IsEmpty()) {
+    if (arguments.Find("project") == nullptr) {
         if (configuration.projectRoots.Count() == 1) {
             path = configuration.projectRoots[0];
         } else {
@@ -18,13 +38,47 @@ bool OpenProject(const JsonValue& arguments, const Configuration& configuration,
             return false;
         }
     }
+    if (path.Trim().IsEmpty()) {
+        problem = "The project path must not be empty.";
+        return false;
+    }
     String resolvedPath;
     const bool allowed = writable ? configuration.CheckWritePath(path, resolvedPath, problem)
                                   : configuration.CheckReadPath(path, resolvedPath, problem);
     if (!allowed) {
         return false;
     }
-    return LoadProject(resolvedPath, project, problem);
+    return ReloadProject(configuration, resolvedPath, writable, project, problem);
+}
+
+bool ReloadProject(const Configuration& configuration, const String& directory, bool writable, ProjectModel& project, String& problem) {
+    String resolved;
+    const bool allowed = writable ? configuration.CheckWritePath(directory, resolved, problem)
+                                  : configuration.CheckReadPath(directory, resolved, problem);
+    if (!allowed || !SamePath(directory, resolved)) {
+        if (problem.IsEmpty()) {
+            problem = String("The project directory was redirected: ") + directory;
+        }
+        return false;
+    }
+    if (!LoadProject(resolved, project, problem) || (writable && !CheckBuildPaths(configuration, project.directory, problem))) {
+        return false;
+    }
+    for (const ProjectModule& module : project.modules) {
+        String checked;
+        const bool permitted = writable ? configuration.CheckWritePath(module.path, checked, problem)
+                                        : configuration.CheckReadPath(module.path, checked, problem);
+        if (!permitted || !SamePath(checked, module.path) || !IsPathInside(checked, project.directory)) {
+            if (problem.IsEmpty()) {
+                problem = String("The module directory was redirected: ") + module.path;
+            }
+            return false;
+        }
+        if (writable && !CheckBuildPaths(configuration, checked, problem)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 bool PrepareBuildEnvironment(const Configuration& configuration, String& problem) {
@@ -42,10 +96,8 @@ bool PrepareBuildEnvironment(const Configuration& configuration, String& problem
     }
     const char* const directoryNames[] = {"home", "hvigor", "npm"};
     for (const char* name : directoryNames) {
-        const String path = JoinPath(configuration.cacheRoot, String(name));
-        uint32_t systemError = 0;
-        if (!CreateDirectories(path, systemError)) {
-            problem = String("The directory ") + path + " could not be created: " + DescribeSystemError(systemError);
+        String path;
+        if (!configuration.PrepareCacheDirectory(name, path, problem)) {
             return false;
         }
     }
@@ -64,6 +116,7 @@ JsonValue ArtifactsToJson(const Array<BuildArtifact>& artifacts, const String& k
         item.SetText(String("kind"), artifact.kind);
         if (!artifact.module.IsEmpty()) {
             item.SetText(String("module"), artifact.module);
+            item.SetText("target", artifact.target);
         }
         item.SetBoolean(String("signed"), artifact.isSigned);
         item.SetInteger(String("byteCount"), static_cast<int64_t>(artifact.byteCount));

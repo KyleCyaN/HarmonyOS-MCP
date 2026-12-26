@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { AppStore } from '../model/AppStore';
 import { TimerState } from '../model/Models';
 import { formatClock } from '../model/TaskLogic';
@@ -8,16 +9,16 @@ import { StatsView } from '../views/StatsView';
 import { SettingsView } from '../views/SettingsView';
 
 interface NavItem {
-  label: string;
+  label: Resource;
   symbol: Resource;
 }
 
 const NAV_ITEMS: NavItem[] = [
-  { label: '概览', symbol: $r('sys.symbol.house') },
-  { label: '看板', symbol: $r('sys.symbol.list_square_bill') },
-  { label: '专注', symbol: $r('sys.symbol.timer') },
-  { label: '统计', symbol: $r('sys.symbol.histogram') },
-  { label: '设置', symbol: $r('sys.symbol.gearshape') }
+  { label: $r('app.string.core_nav_dashboard'), symbol: $r('sys.symbol.house') },
+  { label: $r('app.string.core_nav_board'), symbol: $r('sys.symbol.list_square_bill') },
+  { label: $r('app.string.core_nav_focus'), symbol: $r('sys.symbol.timer') },
+  { label: $r('app.string.core_nav_stats'), symbol: $r('sys.symbol.histogram') },
+  { label: $r('app.string.core_nav_settings'), symbol: $r('sys.symbol.gearshape') }
 ];
 
 @Entry
@@ -43,15 +44,16 @@ struct Index {
     return this.current === index ? $r('app.color.brand') : $r('app.color.text_primary');
   }
 
-  miniTimerLabel(): string {
-    return this.store.timerState === TimerState.Paused ? '已暂停' : '专注中';
+  miniTimerLabel(): Resource {
+    return this.store.timerState === TimerState.Paused ?
+      $r('app.string.core_focus_paused') : $r('app.string.core_focus_running');
   }
 
   @Builder
   sidebar() {
     Column({ space: 6 }) {
       Row({ space: 10 }) {
-        Text('K')
+        Text($r('app.string.core_initial'))
           .fontSize(18)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.on_brand'))
@@ -61,11 +63,11 @@ struct Index {
           .borderRadius(10)
           .backgroundColor($r('app.color.brand'))
         Column({ space: 2 }) {
-          Text('Kairos')
+          Text($r('app.string.ability_label'))
             .fontSize(18)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
-          Text('任务与专注')
+          Text($r('app.string.core_subtitle'))
             .fontSize(11)
             .fontColor($r('app.color.text_secondary'))
         }
@@ -120,7 +122,7 @@ struct Index {
     }
     .width('100%')
     .height(44)
-    .padding({ left: 12, right: 12 })
+    .padding({ start: LengthMetrics.vp(12), end: LengthMetrics.vp(12) })
     .borderRadius(12)
     .backgroundColor(this.navBackground(index))
     .id(`nav_${index}`)
@@ -182,7 +184,33 @@ struct Index {
 
   build() {
     Column() {
-      if (this.isWide()) {
+      if (this.store.saveFailed) {
+        Row({ space: 12 }) {
+          Text($r('app.string.core_save_failed'))
+            .layoutWeight(1)
+            .fontSize(14)
+            .fontColor($r('app.color.text_primary'))
+          Button($r('app.string.core_retry_save'))
+            .id('retry_save')
+            .onClick(() => this.store.retrySave())
+        }
+        .id('save_failed')
+        .width('100%')
+        .padding(12)
+        .backgroundColor($r('app.color.brand_soft'))
+      }
+      if (this.store.loadFailed) {
+        Column({ space: 16 }) {
+          Text($r('app.string.core_load_failed'))
+            .fontColor($r('app.color.text_primary'))
+          Button($r('app.string.core_retry'))
+            .id('retry_load')
+            .onClick(() => this.store.retryLoad())
+        }
+        .padding(24)
+        .justifyContent(FlexAlign.Center)
+        .height('100%')
+      } else if (this.isWide()) {
         Row() {
           this.sidebar()
           Column() {
@@ -192,7 +220,7 @@ struct Index {
           .height('100%')
         }
         .width('100%')
-        .height('100%')
+        .layoutWeight(1)
       } else {
         Column() {
           Column() {
@@ -204,7 +232,7 @@ struct Index {
           this.bottomBar()
         }
         .width('100%')
-        .height('100%')
+        .layoutWeight(1)
       }
     }
     .width('100%')

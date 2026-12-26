@@ -10,7 +10,7 @@ struct PerformanceSample {
     double cpuPercent = -1.0;           // -1: unknown, also below
     int64_t framesPerSecond = -1;
     int64_t refreshRate = -1;
-    int64_t processId = -1;
+    int64_t processId = -1;             // -1: absent, 0: invalid or conflicting
     int64_t memoryKilobytes = -1;       // PSS
     int64_t arktsHeapKilobytes = -1;
     int64_t nativeHeapKilobytes = -1;

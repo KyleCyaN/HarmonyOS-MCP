@@ -7,6 +7,7 @@
 #include <shellapi.h>
 #include <string.h>
 
+#include "Core/Path.h"
 #include "Core/WideString.h"
 
 #pragma comment(lib, "iphlpapi.lib")
@@ -49,13 +50,21 @@ DWORD FindListeningProcess(uint16_t port) {
     if (table == nullptr) {
         return 0;
     }
+    DWORD selected = 0;
     for (DWORD i = 0; i < table->dwNumEntries; ++i) {
         const MIB_TCPROW_OWNER_PID& row = table->table[i];
-        if (static_cast<u_short>(ntohs(static_cast<u_short>(row.dwLocalPort))) == port) {
-            return row.dwOwningPid;
+        if (ntohs(static_cast<u_short>(row.dwLocalPort)) != port) {
+            continue;
         }
+        if (row.dwLocalAddr != INADDR_ANY && row.dwLocalAddr != htonl(INADDR_LOOPBACK)) {
+            continue;
+        }
+        if (row.dwOwningPid == 0 || (selected != 0 && selected != row.dwOwningPid)) {
+            return 0;
+        }
+        selected = row.dwOwningPid;
     }
-    return 0;
+    return selected;
 }
 
 using QueryFunction = LONG(WINAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
@@ -66,7 +75,7 @@ struct CommandLineHeader {
     wchar_t* text;
 };
 
-String ReadCommandLine(DWORD processId) {
+String ReadCommandLine(DWORD processId, String& executable, uint64_t& created) {
     if (processId == 0) {
         return String();
     }
@@ -76,6 +85,17 @@ String ReadCommandLine(DWORD processId) {
     }
     String commandLine;
     for (;;) {
+        FILETIME startTime, exitTime, kernelTime, userTime;
+        if (!GetProcessTimes(processHandle, &startTime, &exitTime, &kernelTime, &userTime)) {
+            break;
+        }
+        created = (static_cast<uint64_t>(startTime.dwHighDateTime) << 32) | startTime.dwLowDateTime;
+        wchar_t program[4096];
+        DWORD length = 4096;
+        if (!QueryFullProcessImageNameW(processHandle, 0, program, &length)) {
+            break;
+        }
+        executable = WideToUtf8(program, length);
         HMODULE module = GetModuleHandleW(L"ntdll.dll");
         if (module == nullptr) {
             break;
@@ -112,15 +132,22 @@ String ReadCommandLine(DWORD processId) {
 
 }  // namespace
 
+uint32_t LoopbackListenerPid(uint16_t port) {
+    return FindListeningProcess(port);
+}
+
 PortOwner FindPortOwner(uint16_t port) {
     PortOwner owner;
-    const DWORD processId = FindListeningProcess(port);
+    const DWORD processId = LoopbackListenerPid(port);
     if (processId == 0) {
         return owner;
     }
     owner.found = true;
     owner.processId = static_cast<int64_t>(processId);
-    const String commandLine = ReadCommandLine(processId);
+    const String commandLine = ReadCommandLine(processId, owner.executable, owner.created);
+    if (LoopbackListenerPid(port) != processId) {
+        return PortOwner();
+    }
     if (commandLine.IsEmpty()) {
         return owner;
     }
@@ -140,6 +167,107 @@ PortOwner FindPortOwner(uint16_t port) {
     }
     LocalFree(parsedArguments);
     return owner;
+}
+
+bool LocalDeviceIdentity::Capture(const String& serial, String& problem, PortOwnerFunction lookup) {
+    *this = LocalDeviceIdentity();
+    const String prefix("127.0.0.1:");
+    if (!serial.StartsWith(prefix)) {
+        captured = true;
+        return true;
+    }
+    int64_t value = 0;
+    if (!serial.Substring(prefix.Length()).ParseInteger(value) || value < 1 || value > 65535 ||
+        serial != prefix + String::FromInteger(value)) {
+        problem = "Invalid local device port.";
+        return false;
+    }
+    port = static_cast<uint16_t>(value);
+    findOwner = lookup ? lookup : FindPortOwner;
+    const PortOwner owner = findOwner(port);
+    if (!owner.found || owner.processId <= 0 || (findOwner == FindPortOwner && !owner.created)) {
+        problem = "Cannot verify the local device listener. Check the device connection.";
+        return false;
+    }
+    pid = owner.processId;
+    created = owner.created;
+    captured = true;
+    return true;
+}
+
+bool LocalDeviceIdentity::Verify(String& problem) const {
+    if (!captured) {
+        problem = "The local device identity was not captured.";
+        return false;
+    }
+    if (!port) {
+        return true;
+    }
+    const PortOwner owner = findOwner(port);
+    if (!owner.found || owner.processId != pid || owner.created != created) {
+        problem = "The local device listener changed. Select the device again.";
+        return false;
+    }
+    return true;
+}
+
+// True when the program that listens on the port of the device is the emulator with this name.
+bool IsDeviceOfEmulator(PortOwnerFunction findOwner, const String& serial, const String& emulatorName,
+                        const String& executable, const String& instanceRoot, int64_t* observedPid) {
+    const String prefix("127.0.0.1:");
+    int64_t port = 0;
+    if (!serial.StartsWith(prefix) || !serial.Substring(prefix.Length()).ParseInteger(port) || port < 1 || port > 65535 ||
+        serial != prefix + String::FromInteger(port)) {
+        return false;
+    }
+    const PortOwner owner = findOwner(static_cast<uint16_t>(port));
+    if (!owner.found || owner.processId <= 0 || owner.arguments.IsEmpty() ||
+        !FileNameOf(owner.arguments[0]).EqualsIgnoreCase("Emulator.exe")) {
+        return false;
+    }
+    if (!executable.IsEmpty()) {
+        const String expected = ResolveRealPath(executable);
+        if (expected.IsEmpty() || !SamePath(expected, ResolveRealPath(owner.executable))) {
+            return false;
+        }
+    }
+    // Directory arguments such as -imageRoot can end with an unrelated instance name.
+    bool started = false;
+    bool hasPort = false;
+    bool hasRoot = false;
+    for (size_t i = 1; i < owner.arguments.Count(); ++i) {
+        const String& argument = owner.arguments[i];
+        if (argument.EqualsIgnoreCase("-start")) {
+            if (started || ++i == owner.arguments.Count() || owner.arguments[i] != emulatorName) {
+                return false;
+            }
+            started = true;
+        } else if (argument.EqualsIgnoreCase("-hdcport")) {
+            int64_t configuredPort = 0;
+            if (hasPort || ++i == owner.arguments.Count() || !owner.arguments[i].ParseInteger(configuredPort) || configuredPort != port) {
+                return false;
+            }
+            hasPort = true;
+        } else if (argument.EqualsIgnoreCase("-instancePath")) {
+            if (hasRoot || ++i == owner.arguments.Count()) {
+                return false;
+            }
+            hasRoot = true;
+            if (!instanceRoot.IsEmpty()) {
+                const String expected = ResolveRealPath(instanceRoot);
+                if (expected.IsEmpty() || !SamePath(expected, ResolveRealPath(owner.arguments[i]))) {
+                    return false;
+                }
+            }
+        }
+    }
+    if (!started || (!instanceRoot.IsEmpty() && !hasRoot)) {
+        return false;
+    }
+    if (observedPid != nullptr) {
+        *observedPid = owner.processId;
+    }
+    return true;
 }
 
 }  // namespace HarmonyMcp

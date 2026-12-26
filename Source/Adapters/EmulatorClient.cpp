@@ -3,6 +3,8 @@
 #include "Core/FileSystem.h"
 #include "Core/Process.h"
 
+#include <windows.h>
+
 namespace HarmonyMcp {
 
 namespace {
@@ -154,7 +156,7 @@ bool ParseEmulatorInstances(const String& output, Array<EmulatorInstance>& insta
             instance.hdcPort = port;
         }
         const String running = LookUp(item, "isRunning");
-        if (!running.IsEmpty()) {
+        if (running.EqualsIgnoreCase("true") || running.EqualsIgnoreCase("false")) {
             instance.runningKnown = true;
             instance.running = running.EqualsIgnoreCase(String("true"));
         }
@@ -212,7 +214,15 @@ EmulatorOutcome EmulatorClient::Run(const Array<String>& arguments, uint32_t tim
     request.timeoutMilliseconds = timeoutMilliseconds;
     request.cancelEvent = cancellation != nullptr ? cancellation->Handle() : nullptr;
     request.keepChildrenAlive = true;
+    // The Windows installer otherwise sends refusal messages only to a
+    // debugger. Scope console logging to this child, never to -imageList.
+    const bool installing = !arguments.IsEmpty() && arguments[0] == "-install";
+    if (installing) {
+        request.environment.Push(EnvironmentEntry{"QT_FORCE_STDERR_LOGGING", "1"});
+        request.environment.Push(EnvironmentEntry{"QT_LOGGING_TO_CONSOLE", "1"});
+    }
     const ProcessResult result = RunProcess(request);
+    outcome.started = result.started;
     outcome.output = result.output;
 
     if (result.status == ProcessStatus::StartFailed) {
@@ -228,7 +238,23 @@ EmulatorOutcome EmulatorClient::Run(const Array<String>& arguments, uint32_t tim
         return outcome;
     }
 
-    const String errorText = result.errorOutput.Trim();
+    if (result.outputTruncated) {
+        outcome.problem = "The emulator output was truncated. Its result cannot be verified.";
+        return outcome;
+    }
+    String errorText = result.errorOutput.Trim();
+    if (installing && result.exitCode == 0 && !errorText.IsEmpty()) {
+        // A network-adapter probe can warn even when the download succeeded.
+        // Only discard this specific Qt warning. The caller checks -imageList.
+        String diagnostics;
+        for (const String& line : errorText.SplitLines()) {
+            if (!line.StartsWith("qt.network.monitor: Could not get the INetworkConnection instance for the adapter GUID.")) {
+                diagnostics.Append(line);
+                diagnostics.AppendCharacter('\n');
+            }
+        }
+        errorText = diagnostics.Trim();
+    }
     if (result.exitCode == 0 && errorText.IsEmpty()) {
         outcome.succeeded = true;
         return outcome;
@@ -245,7 +271,7 @@ EmulatorOutcome EmulatorClient::Run(const Array<String>& arguments, uint32_t tim
     return outcome;
 }
 
-bool EmulatorClient::ListInstances(Array<EmulatorInstance>& instances, String& problem) const {
+bool EmulatorClient::ListInstances(Array<EmulatorInstance>& instances, String& problem, uint32_t timeoutMilliseconds) const {
     instances.Clear();
     problem.Clear();
     Array<String> arguments;
@@ -255,7 +281,11 @@ bool EmulatorClient::ListInstances(Array<EmulatorInstance>& instances, String& p
         arguments.Push(String("-instancePath"));
         arguments.Push(configuration.emulatorInstancePath);
     }
-    const EmulatorOutcome outcome = Run(arguments, 30000);
+    if (!timeoutMilliseconds) {
+        problem = "Timed out before checking the emulator state.";
+        return false;
+    }
+    const EmulatorOutcome outcome = Run(arguments, timeoutMilliseconds);
     if (!outcome.succeeded) {
         problem = outcome.problem;
         return false;
@@ -267,19 +297,23 @@ bool EmulatorClient::ListInstances(Array<EmulatorInstance>& instances, String& p
     return true;
 }
 
-bool EmulatorClient::FindInstance(const String& name, bool& found, EmulatorInstance& instance, String& problem) const {
+bool EmulatorClient::FindInstance(const String& name, bool& found, EmulatorInstance& instance, String& problem,
+                                  uint32_t timeoutMilliseconds) const {
     found = false;
     instance = EmulatorInstance();
     problem.Clear();
     Array<EmulatorInstance> instances;
-    if (!ListInstances(instances, problem)) {
+    if (!ListInstances(instances, problem, timeoutMilliseconds)) {
         return false;
     }
     for (size_t i = 0; i < instances.Count(); ++i) {
         if (instances[i].name == name) {
+            if (found) {
+                problem = "Multiple emulator instances have the same name.";
+                return false;
+            }
             instance = instances[i];
             found = true;
-            return true;
         }
     }
     return true;
@@ -391,7 +425,11 @@ bool EmulatorClient::Delete(const String& name, String& problem) const {
         problem = String("No emulator is named ") + name + String(".");
         return false;
     }
-    if (instance.runningKnown && instance.running) {
+    if (!instance.runningKnown) {
+        problem = String("Cannot verify that the emulator ") + name + " is stopped. Nothing was deleted.";
+        return false;
+    }
+    if (instance.running) {
         problem = String("The emulator ") + name + String(" is running. Stop it first with emulator_stop.");
         return false;
     }
@@ -491,7 +529,12 @@ bool EmulatorClient::Start(const EmulatorStartRequest& request, String& problem)
     return true;
 }
 
-bool EmulatorClient::Stop(const String& name, uint32_t timeoutMilliseconds, String& problem) const {
+bool EmulatorClient::Stop(const String& name, uint32_t timeoutMilliseconds, String& problem, const EmulatorControlTarget* target) const {
+    const uint64_t deadline = GetTickCount64() + timeoutMilliseconds;
+    const auto remaining = [deadline]() -> uint32_t {
+        const uint64_t now = GetTickCount64();
+        return now < deadline ? static_cast<uint32_t>(deadline - now) : 0;
+    };
     problem.Clear();
     if (!IsValidEmulatorName(name)) {
         problem = invalidNameProblem;
@@ -499,41 +542,61 @@ bool EmulatorClient::Stop(const String& name, uint32_t timeoutMilliseconds, Stri
     }
     bool found = false;
     EmulatorInstance instance;
-    if (!FindInstance(name, found, instance, problem)) {
+    if (!FindInstance(name, found, instance, problem, remaining())) {
         return false;
     }
     if (!found) {
         problem = String("No emulator is named ") + name + String(".");
         return false;
     }
-    if (instance.runningKnown && !instance.running) {
+    if (!instance.runningKnown) {
+        problem = String("Cannot verify the running state of the emulator ") + name + ".";
+        return false;
+    }
+    if (!instance.running) {
         problem = String("The emulator ") + name + String(" is not running.");
         return false;
     }
 
+    if (target != nullptr) {
+        int64_t pid = 0;
+        if ((instance.hdcPort != 0 && target->serial != String("127.0.0.1:") + String::FromInteger(instance.hdcPort)) ||
+            !target->findOwner || !IsDeviceOfEmulator(target->findOwner, target->serial, name, configuration.EmulatorPath(),
+                                                      configuration.emulatorInstancePath, &pid) ||
+            pid != target->pid || !target->identity.Verify(problem)) {
+            problem = "The device changed before stopping the emulator.";
+            return false;
+        }
+    }
     Array<String> arguments;
     arguments.Push(String("-stop"));
     arguments.Push(name);
-    const EmulatorOutcome outcome = Run(arguments, 60000);
+    const uint32_t timeout = remaining();
+    if (!timeout) {
+        problem = "Timed out before stopping the emulator.";
+        return false;
+    }
+    const EmulatorOutcome outcome = Run(arguments, timeout);
     if (!outcome.succeeded) {
         problem = outcome.problem;
         return false;
     }
-    if (!instance.runningKnown) {
-        return true;
-    }
-
-    uint32_t pausedMilliseconds = 0;
-    while (pausedMilliseconds < timeoutMilliseconds) {
-        if (!NextPause(cancellation, 1000)) {
+    while (const uint32_t left = remaining()) {
+        if (!NextPause(cancellation, left > 1000 ? 1000 : left / 2)) {
             problem = "The operation was cancelled.";
             return false;
         }
-        pausedMilliseconds += 1000;
-        if (!FindInstance(name, found, instance, problem)) {
+        if (!FindInstance(name, found, instance, problem, remaining())) {
             return false;
         }
-        if (!found || !instance.running) {
+        if (!found || !instance.runningKnown) {
+            problem = String("Cannot verify that the emulator ") + name + " stopped.";
+            return false;
+        }
+        if (!remaining()) {
+            break;
+        }
+        if (!instance.running) {
             return true;
         }
     }
@@ -542,7 +605,7 @@ bool EmulatorClient::Stop(const String& name, uint32_t timeoutMilliseconds, Stri
     return false;
 }
 
-EmulatorOutcome EmulatorClient::Simulate(const String& name, const Array<String>& arguments) const {
+EmulatorOutcome EmulatorClient::Simulate(const String& name, const Array<String>& arguments, uint32_t timeoutMilliseconds) const {
     EmulatorOutcome outcome;
     if (!IsValidEmulatorName(name)) {
         outcome.problem = invalidNameProblem;
@@ -554,7 +617,7 @@ EmulatorOutcome EmulatorClient::Simulate(const String& name, const Array<String>
     for (size_t i = 0; i < arguments.Count(); ++i) {
         allArguments.Push(arguments[i]);
     }
-    return Run(allArguments, 60000);
+    return Run(allArguments, timeoutMilliseconds);
 }
 
 }  // namespace HarmonyMcp

@@ -65,6 +65,7 @@ TEST_CASE(CreateArkTsProject) {
     CHECK_TEXT(project.bundleName.Data(), "com.example.myapp");
     REQUIRE(project.products.Count() == 1);
     CHECK_TEXT(project.products[0].compatibleSdkVersion.Data(), "5.0.5(17)");
+    CHECK_TEXT(project.products[0].targetSdkVersion.Data(), "5.0.5(17)");
     CHECK_TEXT(project.modelVersion.Data(), "5.0.5");
     CHECK_INTEGER(project.modules.Count(), 1u);
     REQUIRE(project.modules.Count() == 1);
@@ -84,6 +85,12 @@ TEST_CASE(CreateArkTsProject) {
     CHECK(hasComputer);
     CHECK(!project.modules[0].hasNativeCode);
 
+    const String media = JoinPath(directory, "AppScope/resources/base/media");
+    CHECK(FileExists(JoinPath(media, "layered_image.json")));
+    CHECK(FileExists(JoinPath(media, "launcher_background.svg")));
+    CHECK(FileExists(JoinPath(media, "launcher_foreground.svg")));
+    CHECK(FileExists(JoinPath(directory, "entry/src/main/resources/base/media/app_icon.png")));
+
     String indexText;
     uint32_t systemError = 0;
     const String indexPath = JoinPath(directory, String("entry/src/main/ets/pages/Index.ets"));
@@ -102,19 +109,114 @@ TEST_CASE(CreateNativeProject) {
     REQUIRE(fake.IsReady());
     const String directory = NewProjectDirectory(fake, 'b');
     const String arguments = CreateArguments(directory, "Native App", "com.example.myapp",
-                                             "{\"template\":\"native\",\"deviceTypes\":[\"2in1\",\"2in1\"]}");
+                                             R"json({"template":"native","deviceTypes":["2in1","2in1"],"compatibleSdkVersion":"5.1.0(18)"})json");
     const ToolResult result = CallTool(CreateProjectCreateTool(), arguments.Data(), &fake.Settings(), nullptr);
     REQUIRE(!result.IsError());
 
     ProjectModel project;
     String problem;
     REQUIRE(LoadProject(directory, project, problem));
+    REQUIRE(project.products.Count() == 1);
+    CHECK_TEXT(project.products[0].compatibleSdkVersion.Data(), "5.1.0(18)");
+    CHECK_TEXT(project.products[0].targetSdkVersion.Data(), "5.1.0(18)");
+    CHECK_TEXT(project.modelVersion.Data(), "5.1.0");
     CHECK_INTEGER(project.modules.Count(), 1u);
     REQUIRE(project.modules.Count() == 1);
     CHECK(project.modules[0].hasNativeCode);
     CHECK_INTEGER(project.modules[0].nativeArchitectures.Count(), 2u);
     CHECK_INTEGER(project.modules[0].deviceTypes.Count(), 1u);
     CHECK(FileExists(JoinPath(directory, String("entry/src/main/cpp/NativeEntry.cpp"))));
+}
+
+TEST_CASE(CreateUsesInstalledSdkWithoutChangingMinimum) {
+    FakeDeveco fake("ProjectCreateSdk");
+    REQUIRE(fake.IsReady());
+    const String path = JoinPath(fake.Settings().SdkPath(), "default\\sdk-pkg.json");
+    const struct {
+        const char* metadata;
+        const char* expectedTarget;
+    } cases[] = {
+        {R"({"data":{"platformVersion":"26.0.1","apiVersion":"26","version":"26.0.1.130"}})", "26.0.1"},
+        {R"({"data":{"platformVersion":"5.1.0","apiVersion":"18"}})", "5.1.0(18)"},
+        {R"({"data":{"platformVersion":"5.0.4","apiVersion":"16"}})", "5.0.5(17)"},
+        {R"({"data":{"platformVersion":"26.0.1","apiVersion":"25"}})", "5.0.5(17)"},
+        {R"({"data":{"platformVersion":"26.0.1","apiVersion":"26x"}})", "5.0.5(17)"},
+        {R"({"data":{"platformVersion":"26.0.1\"","apiVersion":"26"}})", "5.0.5(17)"},
+        {R"({"data":{"platformVersion":"26.0.1"}})", "5.0.5(17)"},
+        {"invalid", "5.0.5(17)"}
+    };
+    char suffix = 'a';
+    for (const auto& item : cases) {
+        uint32_t systemError = 0;
+        REQUIRE(WriteWholeFile(path, item.metadata, systemError));
+        const String directory = NewProjectDirectory(fake, suffix++);
+        const String args = CreateArguments(directory, "My App", "com.example.myapp", "{}");
+        REQUIRE(!CallTool(CreateProjectCreateTool(), args.Data(), &fake.Settings(), nullptr).IsError());
+        ProjectModel project;
+        String problem;
+        REQUIRE(LoadProject(directory, project, problem));
+        REQUIRE(project.products.Count() == 1);
+        CHECK_TEXT(project.products[0].compatibleSdkVersion.Data(), "5.0.5(17)");
+        CHECK_TEXT(project.products[0].targetSdkVersion.Data(), item.expectedTarget);
+        CHECK_TEXT(project.modelVersion.Data(), "5.0.5");
+    }
+}
+
+TEST_CASE(CreateProjectHonorsCancellationBeforeFirstWrite) {
+    FakeDeveco fake("CreateProjectCancelled");
+    REQUIRE(fake.IsReady());
+    const String directory = NewProjectDirectory(fake, 'c');
+    JsonValue request;
+    JsonParseError parseError;
+    REQUIRE(ParseJson(CreateArguments(directory, "Cancelled", "com.example.app", "{}"), request, parseError));
+    Event cancellation;
+    cancellation.Signal();
+    ToolContext context;
+    context.configuration = &fake.Settings();
+    context.cancellation = &cancellation;
+    const ToolResult result = CreateProjectCreateTool()->Execute(request, context);
+    CHECK(result.IsError());
+    CHECK(TextOf(result).Contains("cancelled"));
+    CHECK(!DirectoryExists(directory));
+}
+
+TEST_CASE(CreateProjectRollbackPreservesConcurrentFiles) {
+    FakeDeveco fake("CreateProjectRollback");
+    REQUIRE(fake.IsReady());
+    const String directory = NewProjectDirectory(fake, 'r');
+    const String first = JoinPath(directory, "AppScope\\app.json5");
+    const String other = JoinPath(directory, "user.txt");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(directory, error));
+    String problem;
+    ProtectedOutputDirectory tree;
+    REQUIRE(tree.Open(fake.Settings(), directory, problem, true));
+    REQUIRE(tree.Write(first, "new", false, problem));
+    REQUIRE(WriteWholeFile(other, "keep", error, false));
+    CHECK(!tree.Write(other, "conflict", false, problem));
+    tree.Rollback(problem);
+    CHECK(!FileExists(first));
+    CHECK(!DirectoryExists(ParentOf(first)));
+    CHECK(DirectoryExists(directory));
+    String content;
+    REQUIRE(ReadWholeFile(other, 32, content, error));
+    CHECK_TEXT(content.Data(), "keep");
+    REQUIRE(RemoveFile(other, error));
+    const String args = CreateArguments(directory, "Retry", "com.example.retry", "{}");
+    CHECK(!CallTool(CreateProjectCreateTool(), args.Data(), &fake.Settings(), nullptr).IsError());
+}
+
+TEST_CASE(CreateProjectRollbackDiscardsOnlyNewTree) {
+    FakeDeveco fake("CreateProjectUncommitted");
+    REQUIRE(fake.IsReady());
+    const String directory = NewProjectDirectory(fake, 'n');
+    String problem;
+    {
+        ProtectedOutputDirectory tree;
+        REQUIRE(tree.Open(fake.Settings(), directory, problem, true));
+        REQUIRE(tree.Write(JoinPath(directory, "entry\\deep\\file.txt"), "new", false, problem));
+    }
+    CHECK(!DirectoryExists(directory));
 }
 
 TEST_CASE(CreateRefusesDirectory) {
@@ -158,6 +260,29 @@ TEST_CASE(CreateChecksNames) {
     const ToolResult sdkResult = CallTool(CreateProjectCreateTool(), sdkArguments.Data(), &fake.Settings(), nullptr);
     CHECK(sdkResult.IsError());
     CHECK_TEXT(TextOf(sdkResult).Data(), "compatibleSdkVersion must look like 5.0.5(17).");
+}
+
+TEST_CASE(CreateLiteralMarkerAndRejectBadVersions) {
+    FakeDeveco fake("CreateLiteralMarker");
+    REQUIRE(fake.IsReady());
+    const String directory = NewProjectDirectory(fake, 'm');
+    const char* const malformed[] = {"...", "123(", "5..0", "()()", "5.0.5(0)", "5.0.5()", "5.0.5(17)extra"};
+    for (const char* version : malformed) {
+        JsonValue options = JsonValue::NewObject();
+        options.SetText("compatibleSdkVersion", version);
+        const String args = CreateArguments(directory, "Example", "com.example.test", options.Serialize().Data());
+        CHECK(CallTool(CreateProjectCreateTool(), args.Data(), &fake.Settings(), nullptr).IsError());
+        CHECK(!DirectoryExists(directory));
+    }
+    const String args = CreateArguments(directory, "@DEVICES@ @SDK@", "com.example.test", "{}");
+    REQUIRE(!CallTool(CreateProjectCreateTool(), args.Data(), &fake.Settings(), nullptr).IsError());
+    String text;
+    uint32_t error = 0;
+    REQUIRE(ReadWholeFile(JoinPath(directory, "AppScope/resources/base/element/string.json"), 8192, text, error));
+    JsonValue parsed;
+    JsonParseError parseError;
+    REQUIRE(ParseJson(text, parsed, parseError));
+    CHECK(text.Contains("@DEVICES@ @SDK@"));
 }
 
 TEST_CASE(CreateEscapesName) {

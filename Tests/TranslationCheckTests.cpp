@@ -48,6 +48,31 @@ TEST_CASE(TranslationHardcoded) {
     CHECK_TEXT(findings[2].text.Data(), "OK");
 }
 
+TEST_CASE(TranslationResourceArgumentsAreVisible) {
+    const String source(
+        "Text($r('app.string.message', 'Welcome', '\xE4\xB8\xAD'))\n"
+        "Button($r('app.string.action', $r('app.string.other', 'Next'), 'Cancel'))\n"
+        "console.info($r('app.string.debug', '\xE4\xB8\xAD'))\n"
+        "Text($r(/* key */ 'app.string.title'))\n");
+    const Array<SourceFinding> findings = FindHardcodedTexts(source);
+    REQUIRE(findings.Count() == 4);
+    CHECK_TEXT(findings[0].text.Data(), "Welcome");
+    CHECK_TEXT(findings[1].text.Data(), "\xE4\xB8\xAD");
+    CHECK_TEXT(findings[2].text.Data(), "Next");
+    CHECK_TEXT(findings[3].text.Data(), "Cancel");
+    CHECK_INTEGER(findings[3].line, 2);
+}
+
+TEST_CASE(TranslationNestedResourceValuesKeepTextContext) {
+    const Array<SourceFinding> found = FindHardcodedTexts(
+        "Text($r('app.string.title', format(upper('Welcome')), $r('app.string.label', wrap('Next'))))\n"
+        "Text($r('app.string.title', $rawfile('image.png')))\n"
+        "console.info(format($r('app.string.log', wrap('Debug'))))\n");
+    REQUIRE(found.Count() == 2);
+    CHECK_TEXT(found[0].text.Data(), "Welcome");
+    CHECK_TEXT(found[1].text.Data(), "Next");
+}
+
 TEST_CASE(TranslationFixedSides) {
     const String source(
         "Text('a').margin({ left: 5, right: 2 }).padding({ top: 1 })\n"

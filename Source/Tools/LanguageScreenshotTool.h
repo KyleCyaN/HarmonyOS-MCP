@@ -6,7 +6,6 @@
 
 namespace HarmonyMcp {
 
-using PortOwnerFunction = PortOwner (*)(uint16_t port);
 
 // findPortOwner is replaced in tests; nullptr: FindPortOwner.
 OwnedPointer<Tool> CreateI18nScreenshotsTool(PortOwnerFunction findPortOwner = nullptr);

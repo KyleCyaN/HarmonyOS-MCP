@@ -20,6 +20,7 @@ struct BuildProblem {
 
 struct BuildReport {
     bool succeeded = false;
+    bool explicitFailure = false;       // distinguishes an error from an absent summary
     String duration;                    // "20 s 87 ms", may be empty
     Array<BuildProblem> problems;       // errors first, otherwise in the order of the output
     size_t errorCount = 0;
@@ -34,6 +35,8 @@ struct InstalledDependency {
 // Fills program, arguments, working directory and environment. scriptPath is one of the script paths of the configuration.
 ProcessRequest MakeNodeRequest(const Configuration& configuration, const String& scriptPath, const Array<String>& arguments,
                                const String& workingDirectory, const Event* cancellation, uint32_t timeoutMilliseconds);
+ProcessResult RunNode(const Configuration& configuration, const String& scriptPath, const Array<String>& arguments,
+                      const String& workingDirectory, const Event* cancellation, uint32_t timeoutMilliseconds, bool writable = true);
 String StripTerminalCodes(const String& text);                       // removes ESC [ ... letter
 // "F:/a/b.ets:9:47" or "F:\a\b.json" -> parts; line and column stay 0 when missing.
 void SplitLocation(const String& text, String& file, int64_t& line, int64_t& column);

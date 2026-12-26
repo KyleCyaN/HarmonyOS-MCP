@@ -4,9 +4,13 @@
 #include "Core/Json.h"
 #include "Core/Path.h"
 #include "Core/String.h"
+#include "Core/SystemLock.h"
 #include "FakeDeveco.h"
 #include "ToolTestSupport.h"
 #include "Tools/LanguageScreenshotTool.h"
+#include "Tools/ToolSupport.h"
+
+#include <windows.h>
 
 namespace HarmonyMcp {
 
@@ -38,8 +42,9 @@ JsonValue HdcRules(const String& bundleName) {
     JsonValue rules = JsonValue::NewArray();
     AddRule(rules, "list targets", String("127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n"));
     AddRule(rules, "param get persist.global.locale", String("en-Latn-US\n"), 1);
-    AddRule(rules, "param get persist.global.locale", String("ar\n"), 1);
-    AddRule(rules, "param get persist.global.locale", String("zh-Hans\n"), 1);
+    // Each requested locale is verified after switching and immediately before capture.
+    AddRule(rules, "param get persist.global.locale", String("ar\n"), 2);
+    AddRule(rules, "param get persist.global.locale", String("zh-Hans\n"), 2);
     AddRule(rules, "param get persist.global.locale", String("en-Latn-US\n"));
     AddRule(rules, "param get persist.global.language", String("zh-Hans\n"));
     AddRule(rules, "bm dump -n", DumpDetailsOutput());
@@ -47,7 +52,7 @@ JsonValue HdcRules(const String& bundleName) {
     AddRule(rules, "aa start", String("start ability successfully."));
     AddRule(rules, "pidof", String("77"));
     AddRule(rules, "hidumper",
-            String("demo0 0 77 62 1 102 0 110 0 [ 10 5 20 10 ] [ 0 0 ]\nharmonyMcpProcesses\n77 ") + bundleName + String("\n"));
+            String("demo0 0 77 62 1 102 0 110 0 [ 10 5 20 10 ] [ 0 0 ]\nTotal window num: 1\nharmonyMcpProcesses\n77 ") + bundleName + String("\n"));
     AddRule(rules, "snapshot_display", String("success\nharmonyMcpFile\n") + String(capturedImageBase64));
     AddRule(rules, "", String());
     return rules;
@@ -60,11 +65,18 @@ JsonValue LanguageEmulatorRules() {
     return rules;
 }
 
+const Configuration* languageConfiguration = nullptr;
+
 PortOwner FakePortOwner(uint16_t port) {
     PortOwner owner;
     owner.found = true;
     owner.processId = 7;
-    owner.arguments.Push(String("F:\\Emulator.exe"));
+    owner.executable = languageConfiguration->EmulatorPath();
+    owner.arguments.Push(owner.executable);
+    owner.arguments.Push("-instancePath");
+    owner.arguments.Push(languageConfiguration->emulatorInstancePath);
+    owner.arguments.Push("-hdcport");
+    owner.arguments.Push(String::FromInteger(port));
     owner.arguments.Push(String("-start"));
     owner.arguments.Push(port == 5555 ? String("Computer") : String("Other"));
     return owner;
@@ -102,11 +114,222 @@ bool HasCallContaining(const JsonValue& calls, const char* text) {
     return false;
 }
 
+// Trigger at a recorded operation instead of relying on a race with the job thread.
+struct LanguageInterruption {
+    const FakeDeveco& fake;
+    const char* afterCall;
+    JobManager* cancel;
+};
+
+const LanguageInterruption* interruption = nullptr;
+
+PortOwner InterruptedOwner(uint16_t port) {
+    PortOwner owner = FakePortOwner(port);
+    if (HasCallContaining(interruption->fake.HdcCalls(), interruption->afterCall) ||
+        HasCallContaining(interruption->fake.EmulatorCalls(), interruption->afterCall)) {
+        if (interruption->cancel) {
+            interruption->cancel->CancelAll();
+        } else {
+            ++owner.processId;
+        }
+    }
+    return owner;
+}
+
+void CheckInterruptedScreenshots(const char* name, const char* afterCall, bool cancel, bool locked = false) {
+    FakeDeveco fake(name);
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    const String folder = fake.Settings().projectRoots[0];
+    JsonValue args = ArgumentsWithLanguages("com.example.demo", folder.Data());
+    args.SetInteger("settleSeconds", 1);
+    JsonValue rules = HdcRules("com.example.demo");
+    if (cancel) {
+        // Cancellation immediately after the first command skips its verification read.
+        rules = JsonValue::NewArray();
+        AddRule(rules, "list targets", "127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n");
+        AddRule(rules, "param get persist.global.locale", "en-Latn-US\n");
+        AddRule(rules, "bm dump -n", DumpDetailsOutput());
+    }
+    const String text = rules.Serialize();
+    fake.SetHdcRules(locked ? text.Replace("start ability successfully.", "Error Code: 10106102").Data() : text.Data());
+    fake.SetEmulatorRules(LanguageEmulatorRules().Serialize().Data());
+    JobManager jobs;
+    const LanguageInterruption trigger{fake, afterCall, cancel ? &jobs : nullptr};
+    interruption = &trigger;
+    const ToolResult reply = CallTool(CreateI18nScreenshotsTool(InterruptedOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    CHECK(reply.IsError());
+    const JsonValue data = DataOf(reply);
+    const JsonValue* result = data.Find("result");
+    REQUIRE(result != nullptr);
+    CHECK(!FileExists(JoinPath(folder, "com.example.demo-ar.jpg")));
+    CHECK_INTEGER(CountContentItemsOfType(reply, "image"), 0);
+    const JsonValue calls = fake.EmulatorCalls();
+    if (cancel) {
+        CHECK_TEXT(data.GetText("state").Data(), "cancelled");
+        if (String(afterCall) == "param get persist.global.locale") {
+            CHECK_INTEGER(calls.Count(), 0);
+            CHECK(result->Find("languageRestored") == nullptr);
+        } else {
+            CHECK_INTEGER(calls.Count(), 2);
+            CHECK(CallLine(calls, 1).Contains("-osLanguage en_US"));
+            CHECK(result->GetBoolean("languageRestored"));
+        }
+    } else {
+        CHECK_INTEGER(calls.Count(), 1);
+        CHECK(!result->GetBoolean("languageRestored", true));
+        CHECK(result->GetText("restoreProblem").Contains("changed"));
+        CHECK(HasCallContaining(fake.HdcCalls(), afterCall) || HasCallContaining(calls, afterCall));
+        if (String(afterCall) == "-osLanguage ar") {
+            CHECK(!HasCallContaining(fake.HdcCalls(), "aa force-stop"));
+        }
+        if (String(afterCall) == "aa force-stop") {
+            CHECK(!HasCallContaining(fake.HdcCalls(), "aa start"));
+        }
+        if (String(afterCall) == "aa start") {
+            CHECK(!HasCallContaining(fake.HdcCalls(), "dircFling"));
+            CHECK(!HasCallContaining(fake.HdcCalls(), "snapshot_display"));
+        }
+    }
+}
+
 }  // namespace
+
+TEST_CASE(LanguageScreenshotsOnlyRestoreAfterStartedSwitch) {
+    CheckInterruptedScreenshots("CancelBeforeSwitch", "param get persist.global.locale", true);
+    CheckInterruptedScreenshots("CancelAfterSwitch", "-osLanguage ar", true);
+}
+
+TEST_CASE(LanguageScreenshotsRestoreAfterFailedStopWithRunningApp) {
+    FakeDeveco fake("LanguageScreenshotsRestoreAfterFailedStopWithRunningApp");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    const String folder = fake.Settings().projectRoots[0];
+    JsonValue rules = JsonValue::NewArray();
+    AddRule(rules, "list targets", "127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n");
+    AddRule(rules, "bm dump -n", DumpDetailsOutput());
+    AddRule(rules, "param get persist.global.locale", "en-Latn-US\n", 1);
+    AddRule(rules, "param get persist.global.locale", "ar\n", 1);
+    AddRule(rules, "param get persist.global.locale", "en-Latn-US\n");
+    AddRule(rules, "aa force-stop", "[Fail] permission denied\n");
+    AddRule(rules, "pidof", "77\n");
+    AddRule(rules, "aa start", "start ability successfully.");
+    fake.SetHdcRules(rules.Serialize().Data());
+    fake.SetEmulatorRules(LanguageEmulatorRules().Serialize().Data());
+    JobManager jobs;
+    const JsonValue args = ArgumentsWithLanguages("com.example.demo", folder.Data());
+    const ToolResult reply = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    CHECK(reply.IsError());
+    const JsonValue data = DataOf(reply);
+    CHECK_TEXT(data.GetText("state").Data(), "failed");
+    const JsonValue* result = data.Find("result");
+    REQUIRE(result != nullptr);
+    CHECK_TEXT(result->GetText("originalLanguage").Data(), "en-Latn-US");
+    CHECK(result->GetBoolean("languageRestored"));
+    CHECK(HasCallContaining(fake.HdcCalls(), "aa force-stop"));
+    CHECK(!HasCallContaining(fake.HdcCalls(), "aa start"));
+    CHECK(!HasCallContaining(fake.HdcCalls(), "snapshot_display"));
+    CHECK(!FileExists(JoinPath(folder, "com.example.demo-ar.jpg")));
+    const JsonValue calls = fake.EmulatorCalls();
+    REQUIRE(calls.Count() == 2);
+    CHECK(CallLine(calls, 0).Contains("-osLanguage ar"));
+    CHECK(CallLine(calls, 1).Contains("-osLanguage en_US"));
+}
+
+TEST_CASE(LanguageScreenshotsRejectReplacedDevice) {
+    CheckInterruptedScreenshots("ReplaceBeforeStop", "-osLanguage ar", false);
+    CheckInterruptedScreenshots("ReplaceBeforeLaunch", "aa force-stop", false);
+    CheckInterruptedScreenshots("ReplaceBeforeCapture", "aa start", false);
+    CheckInterruptedScreenshots("ReplaceBeforeUnlock", "aa start", false, true);
+    CheckInterruptedScreenshots("ReplaceDuringCapture", "snapshot_display", false);
+}
+
+TEST_CASE(LanguageScreenshotsRejectConflictingLocaleAfterFallback) {
+    FakeDeveco fake("LanguageScreenshotsRejectConflictingLocaleAfterFallback");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    JsonValue rules = JsonValue::NewArray();
+    AddRule(rules, "list targets", "127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n");
+    AddRule(rules, "bm dump -n", DumpDetailsOutput());
+    AddRule(rules, "param get persist.global.locale", "Get parameter \"persist.global.locale\" fail! errNum is:1002!\n", 5);
+    JsonValue slow = JsonValue::NewObject();
+    slow.SetText("match", "param get persist.global.locale");
+    slow.SetText("output", "en-Latn-GB\n");
+    slow.SetInteger("delayMilliseconds", 1000);
+    rules.Push(slow);
+    AddRule(rules, "param get persist.global.language", "en-Latn-US\n");
+    fake.SetHdcRules(rules.Serialize().Data());
+    fake.SetEmulatorRules(R"json([{"match":"-osLanguage ar","exitCode":1},{"match":"-osLanguage en_US"}])json");
+    JobManager jobs;
+    const JsonValue args = ArgumentsWithLanguages("com.example.demo", fake.Settings().projectRoots[0].Data());
+    const uint64_t started = GetTickCount64();
+    const ToolResult reply = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    // Five initial probes plus the shared ten-second cleanup budget and process overhead.
+    CHECK(GetTickCount64() - started < 22000);
+    CHECK(reply.IsError());
+    const JsonValue data = DataOf(reply);
+    const JsonValue* result = data.Find("result");
+    REQUIRE(result != nullptr);
+    CHECK_TEXT(result->GetText("originalLanguage").Data(), "en-Latn-US");
+    CHECK(!result->GetBoolean("languageRestored", true));
+    CHECK(result->GetText("restoreProblem").Contains("not verified"));
+    CHECK(HasCallContaining(fake.EmulatorCalls(), "-osLanguage en_US"));
+}
+
+TEST_CASE(LanguageScreenshotsReadAbilityOnlyAfterDeviceLock) {
+    FakeDeveco fake("LanguageScreenshotsReadAbilityOnlyAfterDeviceLock");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    fake.SetHdcRules(HdcRules("com.example.demo").Serialize().Data());
+    SystemLock held(DeviceLockName("127.0.0.1:5555"));
+    REQUIRE(held.Lock(0, nullptr) == LockOutcome::Locked);
+    JobManager jobs;
+    const JsonValue args = ArgumentsWithLanguages("com.example.demo", fake.Settings().projectRoots[0].Data());
+    const ToolResult reply = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    CHECK(reply.IsError());
+    CHECK(TextOf(reply).Contains("Cannot reserve the device"));
+    CHECK(!HasCallContaining(fake.HdcCalls(), "bm dump -n"));
+    CHECK_INTEGER(fake.EmulatorCalls().Count(), 0);
+}
+
+TEST_CASE(LanguageScreenshotsAttachmentsUseCapturedBytes) {
+    FakeDeveco fake("LanguageScreenshotsAttachmentsUseCapturedBytes");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    const String folder = fake.Settings().projectRoots[0];
+    const String first = JoinPath(folder, "com.example.demo-ar.jpg");
+    JsonValue args = ArgumentsWithLanguages("com.example.demo", folder.Data());
+    args.SetInteger("settleSeconds", 1);
+    fake.SetHdcRules(HdcRules("com.example.demo").Serialize().Data());
+    JsonValue rules = JsonValue::NewArray();
+    JsonValue restore = JsonValue::NewObject();
+    JsonValue replace = JsonValue::NewObject();
+    replace.SetText("path", first);
+    replace.SetText("content", "replacement");
+    restore.SetText("match", "-osLanguage en_US");
+    restore.Set("writeFile", Move(replace));
+    rules.Push(Move(restore));
+    AddRule(rules, "-osLanguage", "Scenario simulation success.");
+    fake.SetEmulatorRules(rules.Serialize().Data());
+    JobManager jobs;
+    CHECK(!CreateI18nScreenshotsTool(FakePortOwner)->Describe().idempotent);
+    const ToolResult reply = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    REQUIRE(!reply.IsError());
+    uint32_t error = 0;
+    String text;
+    REQUIRE(ReadWholeFile(first, 100, text, error));
+    CHECK_TEXT(text.Data(), "replacement");
+    CHECK_INTEGER(CountContentItemsOfType(reply, "image"), 2);
+    const String firstImage = reply.Content().ItemAt(1).GetText("data");
+    CHECK(firstImage.StartsWith("/9j/"));
+    CHECK(firstImage == reply.Content().ItemAt(2).GetText("data"));
+    CHECK(!DataOf(reply).Serialize().Contains(firstImage));
+}
 
 TEST_CASE(LanguageScreenshots) {
     FakeDeveco fake("LanguageScreenshots");
     REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
     const String bundleName = String("com.example.demo");
     fake.SetHdcRules(HdcRules(bundleName).Serialize().Data());
     fake.SetEmulatorRules(LanguageEmulatorRules().Serialize().Data());
@@ -138,9 +361,64 @@ TEST_CASE(LanguageScreenshots) {
     CHECK(CallLine(calls, calls.Count() - 1).Contains(String("-osLanguage en_US")));
 }
 
+TEST_CASE(LanguageScreenshotsPreserveExisting) {
+    FakeDeveco fake("LanguageScreenshotsPreserveExisting");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    const String folder = fake.Settings().projectRoots[0];
+    fake.SetHdcRules(HdcRules("com.example.demo").Serialize().Data());
+    const String existing = JoinPath(folder, "com.example.demo-ar.jpg");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(folder, error));
+    REQUIRE(WriteWholeFile(existing, "original", error));
+    const JsonValue args = ArgumentsWithLanguages("com.example.demo", folder.Data());
+    JobManager jobs;
+    const ToolResult result = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    CHECK(result.IsError());
+    CHECK(TextOf(result).Contains("overwrite=true"));
+    CHECK(fake.EmulatorCalls().Count() == 0);
+    String bytes;
+    REQUIRE(ReadWholeFile(existing, 64, bytes, error));
+    CHECK_TEXT(bytes.Data(), "original");
+}
+
+TEST_CASE(LanguageScreenshotsRefuseUnrepresentableRegion) {
+    FakeDeveco fake("LanguageScreenshotsRefuseUnrepresentableRegion");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    fake.SetHdcRules(HdcRules("com.example.demo").Serialize().Replace("en-Latn-US", "en-Latn-GB").Data());
+    const JsonValue args = ArgumentsWithLanguages("com.example.demo", fake.Settings().projectRoots[0].Data());
+    JobManager jobs;
+    const ToolResult result = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    CHECK(result.IsError());
+    CHECK(TextOf(result).Contains("en-Latn-GB"));
+    CHECK(fake.EmulatorCalls().Count() == 0);
+}
+
+TEST_CASE(LanguageScreenshotsRetryLocaleBeforeFallback) {
+    FakeDeveco fake("LanguageScreenshotsRetryLocaleBeforeFallback");
+    REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
+    JsonValue rules = JsonValue::NewArray();
+    AddRule(rules, "list targets", "127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n");
+    AddRule(rules, "param get persist.global.locale", "[Fail] timeout\n", 1);
+    AddRule(rules, "param get persist.global.locale", "en-GB\n");
+    AddRule(rules, "param get persist.global.language", "en\n");
+    AddRule(rules, "bm dump -n", DumpDetailsOutput());
+    fake.SetHdcRules(rules.Serialize().Data());
+    JobManager jobs;
+    const JsonValue args = ArgumentsWithLanguages("com.example.demo", fake.Settings().projectRoots[0].Data());
+    const ToolResult result = CallTool(CreateI18nScreenshotsTool(FakePortOwner), args.Serialize().Data(), &fake.Settings(), &jobs);
+    CHECK(result.IsError());
+    CHECK(TextOf(result).Contains("en-GB"));
+    CHECK(!HasCallContaining(fake.HdcCalls(), "persist.global.language"));
+    CHECK(fake.EmulatorCalls().Count() == 0);
+}
+
 TEST_CASE(LanguageScreenshotsWrongDevice) {
     FakeDeveco fake("LanguageScreenshotsWrongDevice");
     REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
     const String bundleName = String("com.example.demo");
 
     JsonValue rules = JsonValue::NewArray();
@@ -181,6 +459,7 @@ TEST_CASE(LanguageScreenshotsWrongDevice) {
 TEST_CASE(LanguageScreenshotsUnknownLanguage) {
     FakeDeveco fake("LanguageScreenshotsUnknownLanguage");
     REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
     JsonValue rules = JsonValue::NewArray();
     AddRule(rules, "list targets", String("127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n"));
     AddRule(rules, "param get persist.global.locale", String("de-Latn-DE\n"));
@@ -206,6 +485,7 @@ TEST_CASE(LanguageScreenshotsUnknownLanguage) {
 TEST_CASE(LanguageScreenshotsChecks) {
     FakeDeveco fake("LanguageScreenshotsChecks");
     REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
     const String bundleName = String("com.example.demo");
     fake.SetHdcRules(HdcRules(bundleName).Serialize().Data());
     fake.SetEmulatorRules(LanguageEmulatorRules().Serialize().Data());
@@ -252,6 +532,7 @@ TEST_CASE(LanguageScreenshotsChecks) {
 TEST_CASE(LanguageScreenshotsOtherEmulator) {
     FakeDeveco fake("LanguageScreenshotsOtherEmulator");
     REQUIRE(fake.IsReady());
+    languageConfiguration = &fake.Settings();
     const String bundleName = String("com.example.demo");
     fake.SetHdcRules(HdcRules(bundleName).Serialize().Data());
     fake.SetEmulatorRules(LanguageEmulatorRules().Serialize().Data());

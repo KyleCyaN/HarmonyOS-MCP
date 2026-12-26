@@ -126,6 +126,10 @@ TEST_CASE(ProcessCancel) {
     const ProcessResult result = RunProcess(request);
     cancelThread.Join();
     CHECK(result.status == ProcessStatus::Cancelled);
+    CHECK(result.started);
+    const ProcessResult skipped = RunProcess(request);
+    CHECK(skipped.status == ProcessStatus::Cancelled);
+    CHECK(!skipped.started);
     CHECK(result.elapsedMilliseconds < static_cast<uint64_t>(5000));
 }
 

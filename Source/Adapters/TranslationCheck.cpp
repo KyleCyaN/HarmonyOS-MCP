@@ -8,6 +8,7 @@
 #include "Core/WideString.h"
 
 #include <string.h>
+#include <windows.h>
 
 namespace HarmonyMcp {
 
@@ -19,8 +20,6 @@ constexpr size_t sourceFileLimit = 5000;
 constexpr size_t detailLimitBytes = 100;
 constexpr size_t sideSearchLimit = 2000;
 const char* const languageWords[] = {"car", "tv", "sdpi", "mdpi", "ldpi", "dark"};
-const char* const stringSkipMarkers[] = {
-    "console.", "hilog.", "import ", "throw new Error(", "@ohos", "$r(", "$rawfile("};
 const char* const textContexts[] = {
     "Text(", "Button(", "Span(", ".title(", "placeholder:", "message:", "Radio(", ".accessibilityText("};
 
@@ -30,6 +29,7 @@ struct TextLiteral {
     size_t end = 0;                     // index behind the closing quote
     String text;
     bool isTemplate = false;
+    bool resourceArgument = false;
 };
 
 struct ResourceEntry {
@@ -192,68 +192,136 @@ void AddSorted(Array<String>& texts, const String& text) {
     texts[position] = text;
 }
 
-void ValueTexts(const JsonValue& container, Array<String>& texts) {
-    if (!container.IsArray()) {
-        return;
-    }
+bool ValueTexts(const JsonValue& container, bool plural, Array<String>& texts) {
     for (size_t i = 0; i < container.Count(); ++i) {
         const JsonValue& item = container.ItemAt(i);
-        if (item.IsText()) {
+        if (!plural && item.IsText()) {
             texts.Push(item.AsText());
         } else if (item.IsObject()) {
             const JsonValue* text = item.Find(String("value"));
-            if (text != nullptr && text->IsText()) {
-                texts.Push(text->AsText());
+            if (!text || !text->IsText() || (plural && item.GetText("quantity").Trim().IsEmpty())) {
+                return false;
             }
+            texts.Push(text->AsText());
+        } else {
+            return false;
         }
     }
+    return !plural || !texts.IsEmpty();
 }
 
-void ReadResourceArray(const JsonValue& array, const String& kind, const String& file, Array<ResourceEntry>& entries) {
+bool ReadResourceArray(const JsonValue& array, const String& kind, const String& file, Array<ResourceEntry>& entries) {
     if (!array.IsArray()) {
-        return;
+        return false;
     }
     for (size_t i = 0; i < array.Count(); ++i) {
         const JsonValue& item = array.ItemAt(i);
         if (!item.IsObject()) {
-            continue;
+            return false;
         }
         const JsonValue* keyValue = item.Find(String("name"));
-        if (keyValue == nullptr || !keyValue->IsText()) {
-            continue;
+        if (keyValue == nullptr || !keyValue->IsText() || keyValue->AsText().Trim().IsEmpty()) {
+            return false;
         }
         ResourceEntry entry;
         entry.key = keyValue->AsText();
         entry.kind = kind;
         entry.file = file;
         const JsonValue* value = item.Find(String("value"));
-        if (value != nullptr && value->IsText()) {
+        if (kind == "string" && value != nullptr && value->IsText()) {
             entry.value = value->AsText();
-        } else if (value != nullptr && value->IsArray()) {
+        } else if (kind != "string" && value != nullptr && value->IsArray()) {
             Array<String> texts;
-            ValueTexts(*value, texts);
+            if (!ValueTexts(*value, kind == "plural", texts)) {
+                return false;
+            }
             for (size_t j = 0; j < texts.Count(); ++j) {
                 if (j > 0) {
                     entry.value.AppendCharacter('\n');
                 }
                 entry.value.Append(texts[j]);
             }
+        } else {
+            return false;
         }
         entries.Push(Move(entry));
     }
+    return true;
+}
+
+// The project root was resolved by OpenProject. Inspect each child before
+// descending, including fixed names that do not come from a directory listing.
+bool ScanDirectory(const String& path, bool optional, TranslationScan& scan, Array<DirectoryEntry>* entries = nullptr) {
+    const WideString native(ExtendedPath(path));
+    const DWORD attributes = GetFileAttributesW(native.Data());
+    if (attributes == INVALID_FILE_ATTRIBUTES && optional && GetLastError() == ERROR_FILE_NOT_FOUND) {
+        return false;
+    }
+    uint32_t error = 0;
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+        (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || !SamePath(ResolveRealPath(path), path) ||
+        (entries != nullptr && !ListDirectory(path, *entries, error))) {
+        ++scan.skippedDirectories;
+        ++scan.readErrors;
+        return false;
+    }
+    return true;
+}
+
+// A queued file or one of its parent directories can change after enumeration.
+// Verify the handle that supplies the bytes and reject alternate hard links.
+bool ReadScanFile(const String& path, size_t limit, String& content, uint32_t& error) {
+    const WideString native(ExtendedPath(path));
+    const HANDLE file = CreateFileW(native.Data(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                    FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+    const WideString expected(path.StartsWith("\\\\") ? String("\\\\?\\UNC\\") + path.Substring(2) : String("\\\\?\\") + path);
+    Array<wchar_t> actual;
+    actual.Reserve(expected.Length() + 1);
+    const DWORD length = GetFinalPathNameByHandleW(file, actual.Data(), static_cast<DWORD>(expected.Length() + 1),
+                                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    BY_HANDLE_FILE_INFORMATION info = {};
+    error = 0;
+    if (length == 0 || length != expected.Length() ||
+        CompareStringOrdinal(actual.Data(), -1, expected.Data(), -1, TRUE) != CSTR_EQUAL ||
+        !GetFileInformationByHandle(file, &info) || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        error = ERROR_ACCESS_DENIED;
+    } else if (info.nFileSizeHigh != 0 || info.nFileSizeLow > limit) {
+        error = ERROR_FILE_TOO_LARGE;
+    } else if (info.nFileSizeLow != 0) {
+        Array<char> buffer;
+        buffer.Reserve(info.nFileSizeLow);
+        DWORD received = 0;
+        if (!ReadFile(file, buffer.Data(), info.nFileSizeLow, &received, nullptr)) {
+            error = GetLastError();
+        } else if (received != info.nFileSizeLow) {
+            error = ERROR_HANDLE_EOF;
+        } else {
+            content = String(buffer.Data(), received);
+        }
+    }
+    CloseHandle(file);
+    return error == 0;
 }
 
 void LoadResourceDirectory(const String& resourcesDirectory, const String& language, const String& module,
-    Array<ResourceEntry>& entries, Array<TranslationIssue>& issues) {
+    Array<ResourceEntry>& entries, Array<TranslationIssue>& issues, TranslationScan& scan) {
     const String elementDirectory = JoinPath(resourcesDirectory, String("element"));
     Array<DirectoryEntry> directoryEntries;
-    uint32_t systemError = 0;
-    if (!ListDirectory(elementDirectory, directoryEntries, systemError)) {
+    if (!ScanDirectory(resourcesDirectory, false, scan) || !ScanDirectory(elementDirectory, true, scan, &directoryEntries)) {
         return;
     }
     for (size_t i = 0; i < directoryEntries.Count(); ++i) {
         const DirectoryEntry& directoryEntry = directoryEntries[i];
-        if (directoryEntry.isLink || directoryEntry.isDirectory) {
+        if (directoryEntry.isLink) {
+            ++scan.skippedFiles;
+            continue;
+        }
+        if (directoryEntry.isDirectory) {
             continue;
         }
         if (ExtensionOf(directoryEntry.name) != String(".json")) {
@@ -262,7 +330,10 @@ void LoadResourceDirectory(const String& resourcesDirectory, const String& langu
         const String file = JoinPath(elementDirectory, directoryEntry.name);
         String content;
         uint32_t readError = 0;
-        if (!ReadWholeFile(file, resourceFileLimitBytes, content, readError)) {
+        if (!ReadScanFile(file, resourceFileLimitBytes, content, readError)) {
+            ++scan.skippedFiles;
+            ++scan.readErrors;
+            scan.limitReached = scan.limitReached || readError == ERROR_FILE_TOO_LARGE;
             TranslationIssue issue;
             issue.kind = String("invalidFile");
             issue.module = module;
@@ -275,6 +346,7 @@ void LoadResourceDirectory(const String& resourcesDirectory, const String& langu
         JsonValue root;
         JsonParseError parseError;
         if (!ParseJson5(content, root, parseError)) {
+            ++scan.skippedFiles;
             TranslationIssue issue;
             issue.kind = String("invalidFile");
             issue.module = module;
@@ -284,16 +356,31 @@ void LoadResourceDirectory(const String& resourcesDirectory, const String& langu
             issues.Push(Move(issue));
             continue;
         }
-        if (!root.IsObject()) {
-            continue;
-        }
-        for (size_t j = 0; j < root.Count(); ++j) {
+        // Commit only complete files. Never use a partial translation as evidence of coverage.
+        Array<ResourceEntry> parsed;
+        bool valid = root.IsObject();
+        for (size_t j = 0; valid && j < root.Count(); ++j) {
             const JsonMember& member = root.MemberAt(j);
             const bool known = member.name == String("string") || member.name == String("plural") ||
                 member.name == String("strarray");
             if (known) {
-                ReadResourceArray(member.value, member.name, file, entries);
+                valid = ReadResourceArray(member.value, member.name, file, parsed);
             }
+        }
+        if (!valid) {
+            ++scan.skippedFiles;
+            TranslationIssue issue;
+            issue.kind = "invalidFile";
+            issue.module = module;
+            issue.language = language;
+            issue.file = file;
+            issue.detail = "Expected a resource object with valid named string, plural or strarray entries.";
+            issues.Push(Move(issue));
+            continue;
+        }
+        ++scan.scannedFiles;
+        for (auto& entry : parsed) {
+            entries.Push(Move(entry));
         }
     }
 }
@@ -307,24 +394,26 @@ const ResourceEntry* FindEntry(const Array<ResourceEntry>& entries, const String
     return nullptr;
 }
 
-PlaceCheck LoadPlace(const String& module, const String& resourcesDirectory, Array<TranslationIssue>& issues) {
+PlaceCheck LoadPlace(const String& module, const String& resourcesDirectory, Array<TranslationIssue>& issues, TranslationScan& scan) {
     PlaceCheck place;
     place.module = module;
     Array<DirectoryEntry> entries;
-    uint32_t systemError = 0;
-    if (!ListDirectory(resourcesDirectory, entries, systemError)) {
+    if (!ScanDirectory(resourcesDirectory, true, scan, &entries)) {
         return place;
     }
     Array<ResourceDirectory> directories;
     for (size_t i = 0; i < entries.Count(); ++i) {
         const DirectoryEntry& entry = entries[i];
+        if (entry.isLink && entry.isDirectory) {
+            ++scan.skippedDirectories;
+        }
         if (entry.isLink || !entry.isDirectory) {
             continue;
         }
         const String directory = JoinPath(resourcesDirectory, entry.name);
         if (entry.name == String("base")) {
             place.hasBase = true;
-            LoadResourceDirectory(directory, String(), module, place.baseEntries, issues);
+            LoadResourceDirectory(directory, String(), module, place.baseEntries, issues, scan);
             continue;
         }
         const String language = LanguageOf(entry.name);
@@ -348,7 +437,7 @@ PlaceCheck LoadPlace(const String& module, const String& resourcesDirectory, Arr
             place.groups.Push(Move(group));
         }
         Array<ResourceEntry> loaded;
-        LoadResourceDirectory(directories[i].directory, language, module, loaded, issues);
+        LoadResourceDirectory(directories[i].directory, language, module, loaded, issues, scan);
         Array<ResourceEntry>& groupEntries = place.groups[groupIndex].entries;
         for (size_t j = 0; j < loaded.Count(); ++j) {
             if (FindEntry(groupEntries, loaded[j].kind, loaded[j].key) == nullptr) {
@@ -414,15 +503,20 @@ void CheckPlace(const PlaceCheck& place, const Array<String>& languages, Array<T
             AddSorted(languagesFound, language);
         }
     }
-    if (place.hasBase) {
-        size_t stringCount = 0;
-        for (size_t i = 0; i < place.baseEntries.Count(); ++i) {
-            const ResourceEntry& baseEntry = place.baseEntries[i];
-            if (baseEntry.kind != String("string")) {
-                continue;
+    if (!place.hasBase) {
+        for (const auto& group : place.groups) {
+            if (!group.entries.IsEmpty()) {
+                TranslationIssue issue;
+                issue.kind = "missingBase";
+                issue.module = place.module;
+                issue.file = group.entries[0].file;
+                issue.detail = "Localized text has no base resource directory to compare against.";
+                issues.Push(Move(issue));
+                break;
             }
-            ++stringCount;
         }
+    }
+    if (place.hasBase || !place.groups.IsEmpty()) {
         for (size_t i = 0; i < place.groups.Count(); ++i) {
             const String& language = place.groups[i].language;
             const Array<ResourceEntry>& groupEntries = place.groups[i].entries;
@@ -481,7 +575,7 @@ void CheckPlace(const PlaceCheck& place, const Array<String>& languages, Array<T
                 issues.Push(Move(issue));
             }
         }
-        if (stringCount > 0) {
+        if (!place.baseEntries.IsEmpty()) {
             for (size_t i = 0; i < languages.Count(); ++i) {
                 bool fits = false;
                 for (size_t j = 0; j < place.groups.Count(); ++j) {
@@ -503,6 +597,33 @@ void CheckPlace(const PlaceCheck& place, const Array<String>& languages, Array<T
     }
 }
 
+enum class CallKind { Ordinary, Ignored, ResourceKey, ResourceValue };
+
+CallKind ClassifyCall(const String& source, size_t open) {
+    size_t begin = open;
+    while (begin > 0 && (source[begin - 1] == ' ' || source[begin - 1] == '\t' ||
+                         source[begin - 1] == '\r' || source[begin - 1] == '\n')) {
+        --begin;
+    }
+    const size_t end = begin;
+    while (begin > 0) {
+        const char previous = source[begin - 1];
+        if (!IsLetterOrDigit(previous) && previous != '_' && previous != '$' && previous != '.') {
+            break;
+        }
+        --begin;
+    }
+    const String name = source.Substring(begin, end - begin);
+    if (name == "$r") {
+        return CallKind::ResourceKey;
+    }
+    if (name == "$rawfile" || name.StartsWith("console.") || name.StartsWith("hilog.") ||
+        (name == "Error" && begin >= 10 && MatchesAt(source, begin - 10, "throw new "))) {
+        return CallKind::Ignored;
+    }
+    return CallKind::Ordinary;
+}
+
 void ScanArktText(const String& source, Array<TextLiteral>& literals, String& codeOnly) {
     const size_t length = source.Length();
     Array<char> codeBytes;
@@ -516,6 +637,8 @@ void ScanArktText(const String& source, Array<TextLiteral>& literals, String& co
     enum class ScanState { Code, LineComment, BlockComment };
     ScanState state = ScanState::Code;
     int64_t line = 1;
+    Array<CallKind> calls;
+    bool inImport = false;
     for (size_t i = 0; i < length; ++i) {
         const char character = source[i];
         if (state == ScanState::Code) {
@@ -529,6 +652,24 @@ void ScanArktText(const String& source, Array<TextLiteral>& literals, String& co
                 modified[i + 1] = ' ';
                 ++i;
                 state = ScanState::BlockComment;
+            } else if (character == '(') {
+                CallKind kind = ClassifyCall(source, i);
+                if (!calls.IsEmpty() && calls.Last() == CallKind::Ignored) {
+                    kind = CallKind::Ignored;
+                } else if (!calls.IsEmpty() && calls.Last() == CallKind::ResourceValue && kind == CallKind::Ordinary) {
+                    kind = CallKind::ResourceValue;
+                }
+                calls.Push(kind);
+            } else if (character == ')' && !calls.IsEmpty()) {
+                calls.RemoveAt(calls.Count() - 1);
+            } else if (character == ',' && !calls.IsEmpty() && calls.Last() == CallKind::ResourceKey) {
+                // Only the first argument of $r identifies the resource. Later arguments can be displayed verbatim.
+                calls.Last() = CallKind::ResourceValue;
+            } else if (character == 'i' && MatchesAt(source, i, "import ") &&
+                (i == 0 || !IsLetterOrDigit(source[i - 1]))) {
+                inImport = true;
+            } else if (character == ';') {
+                inImport = false;
             } else if (character == '\'' || character == '"' || character == '`') {
                 TextLiteral literal;
                 literal.line = line;
@@ -564,7 +705,11 @@ void ScanArktText(const String& source, Array<TextLiteral>& literals, String& co
                 const bool atLineEnd = !closed && j < length && source[j] == '\n' && character != '`';
                 literal.end = closed ? j + 1 : (atLineEnd ? j : length);
                 literal.text = source.Substring(i + 1, j - i - 1);
-                literals.Push(Move(literal));
+                const CallKind kind = calls.IsEmpty() ? CallKind::Ordinary : calls.Last();
+                if (kind != CallKind::Ignored && kind != CallKind::ResourceKey && !inImport) {
+                    literal.resourceArgument = kind == CallKind::ResourceValue;
+                    literals.Push(Move(literal));
+                }
                 if (closed) {
                     i = j;
                 } else if (atLineEnd) {
@@ -574,10 +719,12 @@ void ScanArktText(const String& source, Array<TextLiteral>& literals, String& co
                 }
             } else if (character == '\n') {
                 ++line;
+                inImport = false;
             }
         } else if (state == ScanState::LineComment) {
             if (character == '\n') {
                 ++line;
+                inImport = false;
                 state = ScanState::Code;
             } else {
                 modified[i] = ' ';
@@ -681,24 +828,18 @@ bool PrecededByTextContext(const String& source, const TextLiteral& literal) {
     for (size_t i = 0; i < sizeof(textContexts) / sizeof(textContexts[0]); ++i) {
         const char* context = textContexts[i];
         const size_t contextLength = strlen(context);
-        if (position >= contextLength && MatchesAt(source, position - contextLength, context)) {
-            return true;
+        if (position < contextLength || !MatchesAt(source, position - contextLength, context)) {
+            continue;
         }
-    }
-    return false;
-}
-
-bool IsSkippedLiteral(const String& source, const TextLiteral& literal) {
-    const size_t start = literal.start;
-    size_t lineStart = start;
-    while (lineStart > 0 && source[lineStart - 1] != '\n') {
-        --lineStart;
-    }
-    const String before = source.Substring(lineStart, start - lineStart);
-    for (size_t i = 0; i < sizeof(stringSkipMarkers) / sizeof(stringSkipMarkers[0]); ++i) {
-        if (before.Contains(String(stringSkipMarkers[i]))) {
-            return true;
+        // Text() is a component, but sampleText() can be a resource lookup helper.
+        const size_t offset = position - contextLength;
+        if (offset > 0 && context[0] != '.') {
+            const char previous = source[offset - 1];
+            if (IsLetterOrDigit(previous) || previous == '_' || previous == '$' || static_cast<unsigned char>(previous) >= 0x80) {
+                continue;
+            }
         }
+        return true;
     }
     return false;
 }
@@ -722,11 +863,8 @@ void CollectHardcodedTexts(const String& source, Array<SourceFinding>& findings)
     ScanArktText(source, literals, codeOnly);
     for (size_t i = 0; i < literals.Count(); ++i) {
         const TextLiteral& literal = literals[i];
-        if (IsSkippedLiteral(source, literal)) {
-            continue;
-        }
         bool isFinding = HasNonLatinCharacter(literal.text);
-        if (!isFinding && HasLetter(literal.text) && PrecededByTextContext(source, literal)) {
+        if (!isFinding && HasLetter(literal.text) && (literal.resourceArgument || PrecededByTextContext(codeOnly, literal))) {
             isFinding = literal.isTemplate ? HasLetterOutsideExpressions(literal.text) : true;
         }
         if (!isFinding) {
@@ -849,42 +987,52 @@ void CollectSourceFindings(const String& file, const String& source, Array<Trans
     }
 }
 
-void CollectEtsFiles(const String& directory, Array<String>& files) {
+void CollectEtsFiles(const String& directory, Array<String>& files, TranslationScan& scan) {
     Array<String> pending;
     pending.Push(directory);
     for (size_t index = 0; index < pending.Count(); ++index) {
         Array<DirectoryEntry> entries;
-        uint32_t systemError = 0;
-        if (!ListDirectory(pending[index], entries, systemError)) {
+        if (!ScanDirectory(pending[index], index == 0, scan, &entries)) {
             continue;
         }
         for (size_t i = 0; i < entries.Count(); ++i) {
             const DirectoryEntry& entry = entries[i];
             if (entry.isLink) {
+                if (entry.isDirectory) {
+                    ++scan.skippedDirectories;
+                } else if (ExtensionOf(entry.name) == ".ets") {
+                    ++scan.skippedFiles;
+                }
                 continue;
             }
             const String path = JoinPath(pending[index], entry.name);
             if (entry.isDirectory) {
                 pending.Push(path);
-            } else if (ExtensionOf(entry.name) == String(".ets") && files.Count() < sourceFileLimit) {
-                files.Push(path);
+            } else if (ExtensionOf(entry.name) == ".ets") {
+                if (files.Count() >= sourceFileLimit || entry.byteCount > sourceFileLimitBytes) {
+                    ++scan.skippedFiles;
+                    scan.limitReached = true;
+                } else {
+                    files.Push(path);
+                }
             }
         }
     }
 }
 
-void CheckSourceDirectory(const String& etsDirectory, const String& module, Array<TranslationIssue>& issues) {
-    if (!DirectoryExists(etsDirectory)) {
-        return;
-    }
+void CheckSourceDirectory(const String& etsDirectory, const String& module, Array<TranslationIssue>& issues, TranslationScan& scan) {
     Array<String> files;
-    CollectEtsFiles(etsDirectory, files);
+    CollectEtsFiles(etsDirectory, files, scan);
     for (size_t i = 0; i < files.Count(); ++i) {
         String content;
         uint32_t readError = 0;
-        if (!ReadWholeFile(files[i], sourceFileLimitBytes, content, readError)) {
+        if (!ReadScanFile(files[i], sourceFileLimitBytes, content, readError) || !IsValidUtf8(content)) {
+            ++scan.readErrors;
+            ++scan.skippedFiles;
+            scan.limitReached = scan.limitReached || readError == ERROR_FILE_TOO_LARGE;
             continue;
         }
+        ++scan.scannedFiles;
         CollectSourceFindings(files[i], content, issues, module);
     }
 }
@@ -903,6 +1051,7 @@ String LanguageOf(const String& directoryName) {
 
 Array<String> FindPlaceholders(const String& text) {
     Array<String> placeholders;
+    Array<String> indexed;
     const size_t length = text.Length();
     size_t i = 0;
     while (i < length) {
@@ -950,8 +1099,15 @@ Array<String> FindPlaceholders(const String& text) {
             ++i;
             continue;
         }
-        AddSorted(placeholders, text.Substring(i, end - i));
+        if (hasIndex) {
+            AddSorted(indexed, text.Substring(i, end - i));
+        } else {
+            placeholders.Push(text.Substring(i, end - i));
+        }
         i = end;
+    }
+    for (auto& item : indexed) {
+        placeholders.Push(Move(item));
     }
     return placeholders;
 }
@@ -969,29 +1125,38 @@ Array<SourceFinding> FindFixedSides(const String& source) {
 }
 
 Array<TranslationIssue> CheckTranslations(const ProjectModel& project, const Array<String>& languages, bool checkSources,
-    Array<String>& languagesFound) {
+    Array<String>& languagesFound, TranslationScan& scan) {
+    scan = TranslationScan();
     languagesFound.Clear();
     Array<TranslationIssue> issues;
-    Array<String> moduleNames;
-    Array<String> modulePaths;
-    Array<String> resourceDirectories;
-    moduleNames.Push(String("AppScope"));
-    modulePaths.Push(JoinPath(project.directory, String("AppScope")));
-    resourceDirectories.Push(JoinPath(project.directory, String("AppScope\\resources")));
-    for (size_t i = 0; i < project.modules.Count(); ++i) {
-        moduleNames.Push(project.modules[i].name);
-        modulePaths.Push(project.modules[i].path);
-        resourceDirectories.Push(JoinPath(project.modules[i].path, String("src\\main\\resources")));
+    const String appScope = JoinPath(project.directory, "AppScope");
+    if (ScanDirectory(appScope, true, scan)) {
+        CheckPlace(LoadPlace("AppScope", JoinPath(appScope, "resources"), issues, scan), languages, issues, languagesFound);
     }
-    for (size_t i = 0; i < moduleNames.Count(); ++i) {
-        if (DirectoryExists(resourceDirectories[i])) {
-            const PlaceCheck place = LoadPlace(moduleNames[i], resourceDirectories[i], issues);
-            CheckPlace(place, languages, issues, languagesFound);
+    for (const ProjectModule& module : project.modules) {
+        Array<DirectoryEntry> entries;
+        const bool inside = IsPathInside(module.path, project.directory);
+        if (!inside || !ScanDirectory(module.path, false, scan, &entries)) {
+            if (!inside) {
+                ++scan.skippedDirectories;
+                ++scan.readErrors;
+            }
+            TranslationIssue issue;
+            issue.kind = "unavailableModule";
+            issue.module = module.name;
+            issue.file = module.path;
+            issue.detail = "Cannot read the declared module directory.";
+            issues.Push(Move(issue));
+            continue;
         }
-        // Sources exist only for modules, never for AppScope.
-        if (checkSources && i > 0) {
-            const String etsDirectory = JoinPath(JoinPath(modulePaths[i], String("src")), String("main\\ets"));
-            CheckSourceDirectory(etsDirectory, moduleNames[i], issues);
+        const String src = JoinPath(module.path, "src");
+        const String mainDirectory = JoinPath(src, "main");
+        if (!ScanDirectory(src, true, scan) || !ScanDirectory(mainDirectory, true, scan)) {
+            continue;
+        }
+        CheckPlace(LoadPlace(module.name, JoinPath(mainDirectory, "resources"), issues, scan), languages, issues, languagesFound);
+        if (checkSources) {
+            CheckSourceDirectory(JoinPath(mainDirectory, "ets"), module.name, issues, scan);
         }
     }
     return issues;

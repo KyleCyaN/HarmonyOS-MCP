@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { AppStore } from '../model/AppStore';
 import { FocusRecord, TaskItem, TaskStatus, TimerState } from '../model/Models';
 import { formatClock, startOfDay } from '../model/TaskLogic';
@@ -16,14 +17,14 @@ export struct FocusView {
     return (this.store.totalSeconds - this.store.remainingSeconds) * 100 / this.store.totalSeconds;
   }
 
-  stateText(): string {
+  stateText(): Resource {
     if (this.store.timerState === TimerState.Running) {
-      return '专注中';
+      return $r('app.string.core_focus_running');
     }
     if (this.store.timerState === TimerState.Paused) {
-      return '已暂停';
+      return $r('app.string.core_focus_paused');
     }
-    return '准备开始';
+    return $r('app.string.focus_ready');
   }
 
   openTasks(): TaskItem[] {
@@ -36,10 +37,10 @@ export struct FocusView {
     return result;
   }
 
-  linkedTitle(): string {
+  linkedTitle(): ResourceStr {
     const task: TaskItem | undefined = this.store.findTask(this.store.linkedTaskId);
     if (task === undefined) {
-      return '自由专注';
+      return $r('app.string.core_focus_free');
     }
     return task.title;
   }
@@ -98,14 +99,14 @@ export struct FocusView {
     return this.store.timerState !== TimerState.Idle;
   }
 
-  primaryButtonText(): string {
-    return this.store.timerState === TimerState.Paused ? '继续' : '开始';
+  primaryButtonText(): Resource {
+    return this.store.timerState === TimerState.Paused ? $r('app.string.focus_resume') : $r('app.string.focus_start');
   }
 
   build() {
     Scroll() {
       Column({ space: 16 }) {
-        Text('专注时钟')
+        Text($r('app.string.focus_title'))
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
@@ -179,10 +180,10 @@ export struct FocusView {
       .height(260)
       Row({ space: 8 }) {
         ForEach(DURATIONS, (minutes: number) => {
-          Text(`${minutes} 分`)
+          Text($r('app.string.focus_duration', minutes))
             .fontSize(13)
             .height(32)
-            .padding({ left: 14, right: 14 })
+            .padding({ start: LengthMetrics.vp(14), end: LengthMetrics.vp(14) })
             .borderRadius(16)
             .backgroundColor(this.durationChipBackground(minutes))
             .fontColor(this.durationChipTextColor(minutes))
@@ -196,7 +197,7 @@ export struct FocusView {
       .justifyContent(FlexAlign.Center)
       Row({ space: 12 }) {
         if (this.store.timerState === TimerState.Running) {
-          Button('暂停')
+          Button($r('app.string.focus_pause'))
             .width(120)
             .height(44)
             .fontSize(16)
@@ -219,7 +220,7 @@ export struct FocusView {
             })
         }
         if (this.isActive()) {
-          Button('放弃')
+          Button($r('app.string.focus_reset'))
             .width(120)
             .height(44)
             .fontSize(16)
@@ -233,7 +234,8 @@ export struct FocusView {
       }
       .justifyContent(FlexAlign.Center)
       if (this.store.finishedCount > 0) {
-        Text(`本次已完成 ${this.store.finishedCount} 轮专注`)
+        Text(this.store.finishedCount === 1 ? $r('app.string.focus_finished_one') :
+          $r('app.string.focus_finished_many', this.store.finishedCount))
           .fontSize(13)
           .fontColor($r('app.color.success'))
           .id('focus_finished')
@@ -243,16 +245,20 @@ export struct FocusView {
     .width('100%')
     .backgroundColor($r('app.color.bg_card'))
     .borderRadius(16)
-    .padding({ top: 32, bottom: 32, left: 20, right: 20 })
+    .padding({
+      top: LengthMetrics.vp(32), bottom: LengthMetrics.vp(32),
+      start: LengthMetrics.vp(20), end: LengthMetrics.vp(20)
+    })
   }
 
   @Builder
-  option(taskId: string, name: string) {
+  option(taskId: string, name: ResourceStr) {
     Row({ space: 10 }) {
-      Circle()
+      Row() {}
         .width(8)
         .height(8)
-        .fill(this.linkCircleColor(taskId))
+        .borderRadius(4)
+        .backgroundColor(this.linkCircleColor(taskId))
       Text(name)
         .fontSize(14)
         .fontColor(this.linkTextColor(taskId))
@@ -262,7 +268,7 @@ export struct FocusView {
     }
     .width('100%')
     .height(40)
-    .padding({ left: 10, right: 10 })
+    .padding({ start: LengthMetrics.vp(10), end: LengthMetrics.vp(10) })
     .borderRadius(10)
     .backgroundColor(this.linkRowBackground(taskId))
     .id(this.linkRowId(taskId))
@@ -276,11 +282,11 @@ export struct FocusView {
   @Builder
   taskCard() {
     Column({ space: 8 }) {
-      Text('关联任务')
+      Text($r('app.string.focus_link'))
         .fontSize(16)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
-      this.option('', '自由专注')
+      this.option('', $r('app.string.core_focus_free'))
       ForEach(this.openTasks(), (item: TaskItem) => {
         this.option(item.id, item.title)
       }, (item: TaskItem) => `${item.id}-${item.title}-${this.store.linkedTaskId === item.id}`)
@@ -295,24 +301,24 @@ export struct FocusView {
   @Builder
   recordCard() {
     Column({ space: 8 }) {
-      Text('今日记录')
+      Text($r('app.string.focus_records'))
         .fontSize(16)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
       if (this.todayRecords().length === 0) {
-        Text('还没有专注记录')
+        Text($r('app.string.focus_empty'))
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
       } else {
         ForEach(this.todayRecords(), (item: FocusRecord) => {
           Row() {
-            Text(item.taskTitle)
+            Text(this.store.recordTitle(item))
               .fontSize(14)
               .fontColor($r('app.color.text_primary'))
               .layoutWeight(1)
               .maxLines(1)
               .textOverflow({ overflow: TextOverflow.Ellipsis })
-            Text(`${this.timeText(item.finishedAt)} · ${item.minutes} 分钟`)
+            Text($r('app.string.focus_record_time', this.timeText(item.finishedAt), item.minutes))
               .fontSize(12)
               .fontColor($r('app.color.text_secondary'))
           }

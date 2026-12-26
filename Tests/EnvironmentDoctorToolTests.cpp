@@ -182,12 +182,35 @@ TEST_CASE(DoctorFindsImages) {
     configuration.emulatorImageRoot = scratchRoot;
 
     EmptyEnvironment environment;
+    const String metadata = JoinPath(imageDirectory, "sdk-pkg.json");
+    const String systemImage = JoinPath(imageDirectory, "system.img");
+    const String vendor = JoinPath(imageDirectory, "vendor.img");
+    const String userdata = JoinPath(imageDirectory, "userdata.img");
+    const DoctorFacts empty = CollectDoctorFacts(configuration, environment, nullptr);
+    CHECK(empty.installedImages.IsEmpty());
+    CHECK_INTEGER(empty.incompleteImages.Count(), 1);
+    const JsonValue report = BuildDoctorReport(configuration, empty);
+    const JsonValue* check = FindCheck(report, "emulator_images");
+    REQUIRE(check != nullptr);
+    CHECK_TEXT(check->GetText("status").Data(), "warning");
+    REQUIRE(WriteWholeFile(metadata, R"({"data":{"version":"9.0.0","path":"system-image,HarmonyOS-9,phone_all_x86"}})", systemError));
+    REQUIRE(WriteWholeFile(systemImage, "system", systemError));
+    REQUIRE(WriteWholeFile(vendor, "vendor", systemError));
+    REQUIRE(WriteWholeFile(userdata, "", systemError));
+    CHECK(CollectDoctorFacts(configuration, environment, nullptr).installedImages.IsEmpty());
+    REQUIRE(WriteWholeFile(userdata, "userdata", systemError));
     const DoctorFacts facts = CollectDoctorFacts(configuration, environment, nullptr);
     REQUIRE(facts.installedImages.Count() == 1);
     CHECK_TEXT(facts.installedImages[0].Data(), "HarmonyOS-9\\phone_all_x86");
     CHECK(facts.freeBytesKnown);
     CHECK(facts.missingComponents.IsEmpty());
 
+    REQUIRE(WriteWholeFile(metadata, "{}", systemError));
+    CHECK(CollectDoctorFacts(configuration, environment, nullptr).installedImages.IsEmpty());
+    RemoveFile(metadata, systemError);
+    RemoveFile(systemImage, systemError);
+    RemoveFile(vendor, systemError);
+    RemoveFile(userdata, systemError);
     RemoveEmptyDirectory(imageDirectory, systemError);
     RemoveEmptyDirectory(versionDirectory, systemError);
     RemoveEmptyDirectory(imageRoot, systemError);

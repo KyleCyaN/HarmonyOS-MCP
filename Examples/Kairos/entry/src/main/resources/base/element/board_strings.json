@@ -1,0 +1,29 @@
+{
+  "string": [
+    { "name": "board_filter_all", "value": "全部" },
+    { "name": "board_drop_hint", "value": "拖动任务到这里" },
+    { "name": "board_search_hint", "value": "搜索标题、备注或标签" },
+    { "name": "board_title", "value": "任务看板" },
+    { "name": "settings_system", "value": "跟随系统" },
+    { "name": "settings_light", "value": "浅色" },
+    { "name": "settings_dark", "value": "深色" },
+    { "name": "settings_confirm_title", "value": "请确认" },
+    { "name": "settings_confirm", "value": "确定" },
+    { "name": "settings_restore_message", "value": "现有的任务和记录会被示例数据替换。" },
+    { "name": "settings_clear_message", "value": "所有任务和专注记录都会被删除，无法恢复。" },
+    { "name": "settings_appearance", "value": "外观" },
+    { "name": "settings_daily_goal", "value": "每日专注目标" },
+    { "name": "settings_goal_minutes", "value": "%d 分钟" },
+    { "name": "settings_minus", "value": "−" },
+    { "name": "settings_plus", "value": "+" },
+    { "name": "settings_goal_decrease", "value": "减少 15 分钟" },
+    { "name": "settings_goal_increase", "value": "增加 15 分钟" },
+    { "name": "settings_data", "value": "数据" },
+    { "name": "settings_summary", "value": "%1$d 项任务，%2$d 条专注记录，仅保存在本机" },
+    { "name": "settings_restore", "value": "恢复示例数据" },
+    { "name": "settings_clear", "value": "清空全部数据" },
+    { "name": "settings_about", "value": "关于" },
+    { "name": "settings_version", "value": "Kairos 1.0.0 · 使用 ArkTS 与 ArkUI 构建" },
+    { "name": "settings_meaning", "value": "Kairos 是古希腊语中「恰当的时刻」" }
+  ]
+}

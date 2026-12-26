@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(HarmonyOsMcp VERSION 0.1.0 LANGUAGES CXX)
+project(HarmonyOsMcp VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -45,7 +45,7 @@ list(REMOVE_ITEM coreSources "${CMAKE_SOURCE_DIR}/Source/Main.cpp")
 
 add_library(HarmonyMcpCore STATIC ${coreSources})
 target_include_directories(HarmonyMcpCore PUBLIC "${CMAKE_SOURCE_DIR}/Source")
-target_link_libraries(HarmonyMcpCore PUBLIC HarmonyMcpOptions winhttp shell32 advapi32 ole32 windowscodecs)
+target_link_libraries(HarmonyMcpCore PUBLIC HarmonyMcpOptions winhttp shell32 advapi32 ole32 windowscodecs user32 gdi32)
 
 add_executable(HarmonyOsMcp Source/Main.cpp)
 set_target_properties(HarmonyOsMcp PROPERTIES OUTPUT_NAME "harmonyos-mcp")
@@ -74,7 +74,8 @@ if(BUILD_TESTING)
     add_dependencies(HarmonyMcpTests ProcessHelper FakeTool HarmonyOsMcp)
 
     add_test(NAME UnitTests COMMAND HarmonyMcpTests)
-    set_tests_properties(UnitTests PROPERTIES TIMEOUT 120)
+    set_tests_properties(UnitTests PROPERTIES TIMEOUT 300
+        PASS_REGULAR_EXPRESSION "[1-9][0-9]* test[(]s[)], 0 failed")
 
     add_test(NAME StyleCheck
         COMMAND "${CMAKE_COMMAND}"
@@ -84,7 +85,12 @@ if(BUILD_TESTING)
 endif()
 
 install(TARGETS HarmonyOsMcp RUNTIME DESTINATION .)
-install(FILES LICENSE README.md README.zh-CN.md DESTINATION .)
+install(FILES
+    LICENSE README.md README.zh-CN.md
+    RELEASE_NOTES.md RELEASE_NOTES.zh-CN.md
+    CHANGELOG.md CHANGELOG.zh-CN.md
+    DESTINATION .
+)
 install(DIRECTORY Docs/Demo DESTINATION Docs)
 install(DIRECTORY Examples DESTINATION .
     PATTERN "build" EXCLUDE

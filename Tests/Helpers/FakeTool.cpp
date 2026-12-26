@@ -181,6 +181,38 @@ static int RunFakeTool(int argumentCount, wchar_t** arguments) {
             return 0;
         }
     }
+    if (rule.Find("receiveContent") != nullptr && argumentCount >= 4 && joined.Contains("file recv ")) {
+        const String target = WideToUtf8(arguments[argumentCount - 1], wcslen(arguments[argumentCount - 1]));
+        if (!target.StartsWith("harmonyMcp-") || FileNameOf(target) != target) {
+            return 98;
+        }
+        String path = JoinPath(CurrentDirectoryText(), target);
+        if (rule.GetBoolean("receiveDirectory", false)) {
+            path = JoinPath(path, "nested\\data.txt");
+            if (!CreateDirectories(ParentOf(path), systemError)) {
+                return 98;
+            }
+        }
+        if (!WriteWholeFile(path, rule.GetText("receiveContent"), systemError, false)) {
+            return 98;
+        }
+    }
+    if (rule.Find("lintReport") != nullptr && argumentCount == 7 && wcscmp(arguments[4], L"-o") == 0) {
+        const String report = WideToUtf8(arguments[5], wcslen(arguments[5]));
+        if (!WriteWholeFile(report, rule.GetText("lintReport"), systemError, false)) {
+            return 98;
+        }
+        if (rule.GetBoolean("lintFlood", false)) {
+            String block;
+            block.Reserve(65536);
+            for (size_t i = 0; i < 65536; ++i) {
+                block.AppendCharacter('x');
+            }
+            for (int i = 0; i < 257; ++i) {
+                WriteStream(STD_OUTPUT_HANDLE, block);
+            }
+        }
+    }
     const JsonValue* writtenFile = rule.Find(String("writeFile"));
     if (writtenFile != nullptr && writtenFile->IsObject()) {
         uint32_t directoryError = 0;
@@ -195,6 +227,23 @@ static int RunFakeTool(int argumentCount, wchar_t** arguments) {
     }
 
     WriteStream(STD_OUTPUT_HANDLE, rule.GetText("output"));
+    if (rule.Find("shellExitCode") != nullptr || ((joined.Contains(" shell head -c ") || joined.Contains("hilog -x -v year") ||
+        joined.Contains(" shell ls -t ") || joined.Contains(" pidof ") || joined.Contains("bm install ") ||
+        joined.Contains("bm uninstall ") || joined.Contains("aa force-stop ") || joined.Contains("aa start ")) && joined.Contains("harmonyMcpExit-")
+        && !rule.GetBoolean("rawCrashOutput", false) && !rule.GetText("output").StartsWith("[Fail]"))) {
+        const size_t marker = joined.IndexOf("harmonyMcpExit-");
+        const size_t suffix = joined.IndexOf("=$?", marker);
+        if (marker == String::notFound || suffix == String::notFound) {
+            return 98;
+        }
+        WriteStream(STD_OUTPUT_HANDLE, joined.Substring(marker, suffix - marker + 1) +
+                    String::FromInteger(rule.GetInteger("shellExitCode", 0)) + "\r\n");
+    }
+    // Existing window fixtures provide the two tables. Raw fixtures exercise missing or invalid markers.
+    if (joined.Contains("hidumper -s WindowManagerService") && joined.Contains("&& echo harmonyMcpWindowsDone") &&
+        !rule.GetBoolean("rawWindowOutput", false) && rule.GetInteger("exitCode", 0) == 0) {
+        WriteStream(STD_OUTPUT_HANDLE, "\nharmonyMcpWindowsDone\n");
+    }
     WriteStream(STD_ERROR_HANDLE, rule.GetText("errorOutput"));
     return static_cast<int>(rule.GetInteger("exitCode", 0));
 }

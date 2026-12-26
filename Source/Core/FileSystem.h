@@ -18,11 +18,14 @@ bool FileExists(const String& path);
 bool DirectoryExists(const String& path);
 bool CreateDirectories(const String& path, uint32_t& systemError);    // creates missing parents too; true when it already exists
 bool ReadWholeFile(const String& path, size_t maximumBytes, String& content, uint32_t& systemError);
-bool WriteWholeFile(const String& path, const String& content, uint32_t& systemError);   // replaces the file in one step
+bool WriteWholeFile(const String& path, const String& content, uint32_t& systemError, bool overwrite = true);
+// Creates a new file with exclusive access. The caller owns the returned
+// handle even after a write failure, and can discard the exact file by handle.
+bool CreateHeldFile(const String& path, const String& content, void*& handle, uint32_t& systemError);
 bool ListDirectory(const String& path, Array<DirectoryEntry>& entries, uint32_t& systemError);   // without "." and "..", sorted by name
 bool RemoveFile(const String& path, uint32_t& systemError);
 bool RemoveEmptyDirectory(const String& path, uint32_t& systemError);
 bool CopyWholeFile(const String& source, const String& target, uint32_t& systemError);   // replaces an existing target file
-bool MovePath(const String& source, const String& target, uint32_t& systemError);        // file or directory; an existing target file is replaced
+bool MovePath(const String& source, const String& target, uint32_t& systemError, bool overwrite = true);
 
 }  // namespace HarmonyMcp

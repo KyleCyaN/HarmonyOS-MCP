@@ -1,5 +1,6 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { AppStore } from '../model/AppStore';
-import { DayValue, TaskItem, TaskStatus, STATUS_NAMES, TAG_NAMES } from '../model/Models';
+import { DayValue, TaskItem, TaskStatus, TAG_NAMES } from '../model/Models';
 import { addDays, focusMinutesOn, heatLevel, lastDays, startOfDay, streakDays } from '../model/TaskLogic';
 import { BarChart } from '../components/BarChart';
 import { StatCard } from '../components/StatCard';
@@ -17,6 +18,11 @@ export struct StatsView {
   @Local store: AppStore = AppStore.instance;
   @Local now: number = Date.now();
   @Local range: number = 7;
+
+  @Computed
+  get streak(): number {
+    return streakDays(this.store.records, this.now);
+  }
 
   days(): DayValue[] {
     const list: DayValue[] = lastDays(this.store.records, this.now, this.range);
@@ -92,7 +98,7 @@ export struct StatsView {
     for (let status: number = 0; status < shades.length; status++) {
       const amount: number = this.countByStatus(status);
       const item: ShareItem = {
-        label: STATUS_NAMES[status],
+        label: this.store.statusName(status),
         amount: amount,
         percent: this.sharePercent(amount),
         shade: shades[status]
@@ -107,7 +113,7 @@ export struct StatsView {
     for (let index: number = 0; index < TAG_NAMES.length; index++) {
       const amount: number = this.countByTag(TAG_NAMES[index]);
       const item: ShareItem = {
-        label: TAG_NAMES[index],
+        label: this.store.tagName(TAG_NAMES[index]),
         amount: amount,
         percent: this.sharePercent(amount),
         shade: $r('app.color.brand')
@@ -145,16 +151,8 @@ export struct StatsView {
     return Math.round(amount * 100 / total);
   }
 
-  private goalHint(): string {
-    return `高亮柱表示达到 ${this.store.dailyGoal} 分钟目标`;
-  }
-
   private shareKey(item: ShareItem): string {
     return `${item.label}-${item.amount}-${item.percent}`;
-  }
-
-  private shareAmount(item: ShareItem): string {
-    return `${item.amount} 项`;
   }
 
   private weekKey(week: DayValue[], weekIndex: number): string {
@@ -170,12 +168,12 @@ export struct StatsView {
   }
 
   @Builder
-  rangeChip(label: string, chipId: string, value: number) {
+  rangeChip(label: Resource, chipId: string, value: number) {
     Text(label)
       .id(chipId)
       .fontSize(13)
       .height(32)
-      .padding({ left: 14, right: 14 })
+      .padding({ start: LengthMetrics.vp(14), end: LengthMetrics.vp(14) })
       .borderRadius(16)
       .textAlign(TextAlign.Center)
       .backgroundColor(this.isSelected(value) ? $r('app.color.brand') : $r('app.color.bg_card'))
@@ -188,7 +186,7 @@ export struct StatsView {
   @Builder
   heatCard() {
     Column({ space: 16 }) {
-      Text('近十二周热力图')
+      Text($r('app.string.stats_heatmap'))
         .fontSize(16)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
@@ -221,7 +219,7 @@ export struct StatsView {
       }
       .width('100%')
       Row({ space: 4 }) {
-        Text('少')
+        Text($r('app.string.stats_low'))
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
         Column()
@@ -253,7 +251,7 @@ export struct StatsView {
           .borderRadius(3)
           .backgroundColor($r('app.color.brand'))
           .opacity(this.heatOpacity(4))
-        Text('多')
+        Text($r('app.string.stats_high'))
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
       }
@@ -272,13 +270,13 @@ export struct StatsView {
       Text(item.label)
         .fontSize(13)
         .fontColor($r('app.color.text_primary'))
-        .width(52)
+        .width(78)
       Progress({ value: item.percent, total: 100, type: ProgressType.Linear })
         .layoutWeight(1)
         .color(item.shade)
         .backgroundColor($r('app.color.bg_soft'))
         .style({ strokeWidth: 8 })
-      Text(this.shareAmount(item))
+      Text($r('app.string.stats_count', item.amount))
         .fontSize(12)
         .fontColor($r('app.color.text_secondary'))
         .width(40)
@@ -291,7 +289,7 @@ export struct StatsView {
   @Builder
   shareCard() {
     Column({ space: 12 }) {
-      Text('任务分布')
+      Text($r('app.string.stats_distribution'))
         .fontSize(16)
         .fontWeight(FontWeight.Medium)
         .fontColor($r('app.color.text_primary'))
@@ -315,41 +313,62 @@ export struct StatsView {
     Scroll() {
       Column({ space: 16 }) {
         Row() {
-          Text('专注统计')
+          Text($r('app.string.stats_title'))
             .fontSize(26)
             .fontWeight(FontWeight.Bold)
             .fontColor($r('app.color.text_primary'))
           Blank()
           Row({ space: 8 }) {
-            this.rangeChip('近 7 天', 'range_7', 7)
-            this.rangeChip('近 14 天', 'range_14', 14)
+            this.rangeChip($r('app.string.stats_range', 7), 'range_7', 7)
+            this.rangeChip($r('app.string.stats_range', 14), 'range_14', 14)
           }
         }
         .width('100%')
 
         GridRow({ columns: this.wide ? 4 : 2, gutter: 16 }) {
           GridCol({ span: 1 }) {
-            StatCard({ caption: '累计时长', amount: this.total().toString(), unit: '分钟', accent: $r('app.color.brand') })
+            StatCard({
+              caption: $r('app.string.stats_total'),
+              amount: this.total().toString(),
+              unit: $r('app.string.stats_minutes'),
+              accent: $r('app.color.brand')
+            })
           }
           GridCol({ span: 1 }) {
-            StatCard({ caption: '日均时长', amount: this.average().toString(), unit: '分钟', accent: $r('app.color.success') })
+            StatCard({
+              caption: $r('app.string.stats_average'),
+              amount: this.average().toString(),
+              unit: $r('app.string.stats_minutes'),
+              accent: $r('app.color.success')
+            })
           }
           GridCol({ span: 1 }) {
-            StatCard({ caption: '单日最佳', amount: this.best().toString(), unit: '分钟', accent: $r('app.color.warning') })
+            StatCard({
+              caption: $r('app.string.stats_best'),
+              amount: this.best().toString(),
+              unit: $r('app.string.stats_minutes'),
+              accent: $r('app.color.warning')
+            })
           }
           GridCol({ span: 1 }) {
-            StatCard({ caption: '连续专注', amount: streakDays(this.store.records, this.now).toString(), unit: '天', accent: $r('app.color.danger') })
+            StatCard({
+              caption: $r('app.string.stats_streak'),
+              amount: this.streak.toString(),
+              unit: this.streak === 1 ? $r('app.string.stats_day') :
+                $r('app.string.stats_days'),
+              accent: $r('app.color.danger')
+            })
           }
         }
         .width('100%')
 
         Column({ space: 16 }) {
-          Text('每日专注时长')
+          Text($r('app.string.stats_daily'))
             .fontSize(16)
             .fontWeight(FontWeight.Medium)
             .fontColor($r('app.color.text_primary'))
           BarChart({ days: this.days(), goal: this.store.dailyGoal, chartHeight: 180 })
-          Text(this.goalHint())
+          Text($r('app.string.stats_goal_hint', this.store.dailyGoal))
             .fontSize(12)
             .fontColor($r('app.color.text_secondary'))
         }

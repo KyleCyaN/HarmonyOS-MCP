@@ -12,7 +12,32 @@ namespace HarmonyMcp {
 namespace {
 
 constexpr size_t maximumConfigurationBytes = 1024 * 1024;
+constexpr size_t maximumSdkPackageBytes = 1024 * 1024;
 constexpr DWORD registryKeyNameUnits = 256;
+
+// An unavailable drive can be configured in advance. Never adopt a later
+// junction's destination when it becomes available.
+String BindRoot(const String& path) {
+    const String real = ResolveRealPath(path);
+    return real.IsEmpty() ? NormalizePath(path) : real;
+}
+
+bool IsBoundRoot(const String& root, const String& expected, const String& actual) {
+    return SamePath(expected.IsEmpty() ? root : expected, actual);
+}
+
+bool IsSafeDefault(const String& path, const ConfigurationEnvironment& environment) {
+    if (path.IsEmpty() || !IsAbsolutePath(ParentOf(path))) {
+        return false;
+    }
+    const String configured = environment.Variable("SystemRoot");
+    if (!configured.IsEmpty() && IsPathInside(path, BindRoot(configured))) {
+        return false;
+    }
+    wchar_t windows[MAX_PATH];
+    const UINT count = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+    return count > 0 && count < MAX_PATH && !IsPathInside(path, BindRoot(WideToUtf8(windows, count)));
+}
 
 bool IsAllowedEntry(const String& name) {
     if (name == "devecoHome" || name == "emulatorImageRoot" || name == "emulatorInstancePath" || name == "cacheRoot") {
@@ -294,6 +319,22 @@ String Configuration::SdkPath() const {
     return JoinPath(devecoHome, String("sdk"));
 }
 
+JsonValue Configuration::ReadSdkMetadata() const {
+    const String sdk = SdkPath();
+    String content;
+    uint32_t systemError = 0;
+    if (sdk.IsEmpty() || !ReadWholeFile(JoinPath(sdk, "default\\sdk-pkg.json"), maximumSdkPackageBytes, content, systemError)) {
+        return JsonValue();
+    }
+    JsonValue package;
+    JsonParseError parseError;
+    if (!ParseJson(content, package, parseError)) {
+        return JsonValue();
+    }
+    const JsonValue* data = package.Find("data");
+    return data != nullptr && data->IsObject() ? *data : JsonValue();
+}
+
 String Configuration::HdcPath() const {
     if (devecoHome.IsEmpty()) {
         return String();
@@ -358,14 +399,15 @@ bool Configuration::CheckReadPath(const String& path, String& resolvedPath, Stri
     bool allowed = false;
     for (size_t i = 0; i < projectRoots.Count(); ++i) {
         const String root = ResolveRealPath(projectRoots[i]);
-        if (!root.IsEmpty() && IsPathInside(resolvedPath, root)) {
+        const String& bound = i < boundProjectRoots.Count() ? boundProjectRoots[i] : projectRoots[i];
+        if (IsBoundRoot(projectRoots[i], bound, root) && IsPathInside(resolvedPath, root)) {
             allowed = true;
             break;
         }
     }
     if (!allowed && !cacheRoot.IsEmpty()) {
         const String root = ResolveRealPath(cacheRoot);
-        if (!root.IsEmpty() && IsPathInside(resolvedPath, root)) {
+        if (IsBoundRoot(cacheRoot, boundCacheRoot, root) && IsPathInside(resolvedPath, root)) {
             allowed = true;
         }
     }
@@ -387,6 +429,202 @@ bool Configuration::CheckWritePath(const String& path, String& resolvedPath, Str
         return false;
     }
     return true;
+}
+
+bool Configuration::PrepareCacheDirectory(const String& name, String& directory, String& problem) const {
+    directory.Clear();
+    problem.Clear();
+    if (cacheRoot.IsEmpty() || name.IsEmpty() || name.Trim() != name || name != FileNameOf(name) || name.EndsWith(".")) {
+        problem = "Expected cacheRoot and one cache directory name.";
+        return false;
+    }
+    String root;
+    if (!CheckWritePath(cacheRoot, root, problem)) {
+        return false;
+    }
+    if (!IsBoundRoot(cacheRoot, boundCacheRoot, root)) {
+        problem = String("The cache root was redirected: ") + cacheRoot;
+        return false;
+    }
+    const String path = JoinPath(root, name);
+    String checked;
+    if (!CheckWritePath(path, checked, problem) || !SamePath(path, checked) || !SamePath(ParentOf(checked), root)) {
+        if (problem.IsEmpty()) {
+            problem = String("The cache directory was redirected: ") + path;
+        }
+        return false;
+    }
+    uint32_t systemError = 0;
+    if (!CreateDirectories(checked, systemError)) {
+        problem = String("The directory ") + checked + " could not be created: " + DescribeSystemError(systemError);
+        return false;
+    }
+    if (!CheckWritePath(path, checked, problem) || !SamePath(path, checked) || !SamePath(ParentOf(checked), root) ||
+        !SamePath(ResolveRealPath(cacheRoot), root) || !DirectoryExists(checked)) {
+        if (problem.IsEmpty()) {
+            problem = String("The cache directory changed while it was being prepared: ") + path;
+        }
+        return false;
+    }
+    directory = Move(checked);
+    return true;
+}
+
+ProtectedOutputDirectory::~ProtectedOutputDirectory() {
+    Close(creating, nullptr);
+}
+
+void ProtectedOutputDirectory::Close(bool rollback, String* problem) {
+    for (size_t i = entries.Count(); i > 0; --i) {
+        const Entry& entry = entries[i - 1];
+        if (rollback && entry.created) {
+            FILE_DISPOSITION_INFO disposition = {TRUE};
+            if (!SetFileInformationByHandle(entry.handle, FileDispositionInfo, &disposition, sizeof(disposition)) && problem) {
+                problem->Append(String(" Could not remove the newly created item: ") + entry.path);
+            }
+        }
+        CloseHandle(entry.handle);
+    }
+    entries.Clear();
+    settings = nullptr;
+    base.Clear();
+    creating = false;
+}
+
+void ProtectedOutputDirectory::Commit() noexcept {
+    Close(false, nullptr);
+}
+
+void ProtectedOutputDirectory::Rollback(String& problem) {
+    Close(creating, &problem);
+}
+
+bool ProtectedOutputDirectory::Pin(const String& directory, bool requireNew, String& problem) {
+    for (const Entry& entry : entries) {
+        if (SamePath(entry.path, directory)) {
+            return true;
+        }
+    }
+    const WideString native(ExtendedPath(directory));
+    bool created = false;
+    if (requireNew || !DirectoryExists(directory)) {
+        String checked;
+        if (!settings->CheckWritePath(directory, checked, problem) || !SamePath(checked, directory)) {
+            if (problem.IsEmpty()) {
+                problem = String("The output directory was redirected: ") + directory;
+            }
+            return false;
+        }
+        if (!CreateDirectoryW(native.Data(), nullptr)) {
+            const DWORD error = GetLastError();
+            if (requireNew || error != ERROR_ALREADY_EXISTS) {
+                problem = String("Cannot create directory ") + directory + ": " + DescribeSystemError(error);
+                return false;
+            }
+        } else {
+            created = true;
+        }
+    }
+    // FILE_LIST_DIRECTORY participates in share checks. Attribute-only
+    // lookups by themselves do not reliably prevent a concurrent rename.
+    const DWORD access = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | (created && creating ? DELETE : 0);
+    const HANDLE handle = CreateFileW(native.Data(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING,
+                                      FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    BY_HANDLE_FILE_INFORMATION info = {};
+    if (handle == INVALID_HANDLE_VALUE || !GetFileInformationByHandle(handle, &info) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != FILE_ATTRIBUTE_DIRECTORY ||
+        !SamePath(ResolveRealPath(directory), directory)) {
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+        problem = String("Cannot verify the output directory: ") + directory;
+        if (created && creating) {
+            problem.Append(" A new directory may remain. Its identity could not be confirmed for cleanup.");
+        }
+        return false;
+    }
+    entries.Push(Entry{directory, handle, created});
+    return true;
+}
+
+bool ProtectedOutputDirectory::Open(const Configuration& configuration, const String& directory, String& problem, bool newTree) {
+    String checked;
+    if (settings != nullptr || !configuration.CheckWritePath(directory, checked, problem) || !SamePath(checked, directory)) {
+        if (problem.IsEmpty()) {
+            problem = String("The output directory was redirected: ") + directory;
+        }
+        return false;
+    }
+    settings = &configuration;
+    creating = newTree;
+    base = checked;
+    Array<String> parents;
+    for (String path = base; IsAbsolutePath(path); path = ParentOf(path)) {
+        parents.Push(path);
+    }
+    for (size_t i = parents.Count(); i > 0; --i) {
+        if (!Pin(parents[i - 1], false, problem)) {
+            Rollback(problem);
+            return false;
+        }
+    }
+    if (!configuration.CheckWritePath(base, checked, problem) || !SamePath(checked, base)) {
+        if (problem.IsEmpty()) {
+            problem = String("The output directory changed during creation: ") + base;
+        }
+        Rollback(problem);
+        return false;
+    }
+    return true;
+}
+
+bool ProtectedOutputDirectory::Write(const String& file, const String& content, bool overwrite, String& problem) {
+    const String path = NormalizePath(file);
+    String checked;
+    if (!settings || !IsAbsolutePath(file) || !IsPathInside(path, base) || SamePath(path, base) ||
+        (creating ? overwrite : !SamePath(ParentOf(path), base)) || !settings->CheckWritePath(path, checked, problem) ||
+        !SamePath(path, checked)) {
+        if (problem.IsEmpty()) {
+            problem = String("Cannot verify the output file: ") + file;
+        }
+        return false;
+    }
+    uint32_t error = 0;
+    if (creating) {
+        Array<String> parents;
+        for (String parent = ParentOf(path); !SamePath(parent, base); parent = ParentOf(parent)) {
+            if (!IsPathInside(parent, base)) {
+                problem = String("Invalid file inside the new project: ") + path;
+                return false;
+            }
+            parents.Push(parent);
+        }
+        for (size_t i = parents.Count(); i > 0; --i) {
+            if (!Pin(parents[i - 1], true, problem)) {
+                return false;
+            }
+        }
+        if (!settings->CheckWritePath(path, checked, problem) || !SamePath(path, checked)) {
+            problem = String("The project file was redirected: ") + path;
+            return false;
+        }
+        void* handle = nullptr;
+        const bool written = CreateHeldFile(path, content, handle, error);
+        if (handle) {
+            entries.Push(Entry{path, handle, true});
+        }
+        if (written) {
+            return true;
+        }
+    } else if (WriteWholeFile(path, content, error, overwrite)) {
+        if (!settings->CheckWritePath(path, checked, problem) || !SamePath(checked, path) || !FileExists(checked)) {
+            problem = String("Cannot verify the saved output file: ") + path;
+            return false;
+        }
+        return true;
+    }
+    problem = String("The file ") + path + " could not be written: " + DescribeSystemError(error);
+    return false;
 }
 
 bool LoadConfiguration(const String& configurationFile, const ConfigurationEnvironment& environment, Configuration& configuration, String& problem) {
@@ -443,15 +681,21 @@ bool LoadConfiguration(const String& configurationFile, const ConfigurationEnvir
                 problem = String("Configuration entry projectRoots has the wrong type");
                 return false;
             }
+            if (roots->Count() == 0) {
+                problem = "Configuration entry projectRoots must contain at least one directory.";
+                return false;
+            }
             for (size_t i = 0; i < roots->Count(); ++i) {
                 const JsonValue& item = roots->ItemAt(i);
                 if (!item.IsText()) {
                     problem = String("Configuration entry projectRoots has the wrong type");
                     return false;
                 }
-                if (!item.AsText().IsEmpty()) {
-                    configuration.projectRoots.Push(item.AsText());
+                if (item.AsText().Trim().IsEmpty()) {
+                    problem = "Configuration entry projectRoots contains an empty directory name.";
+                    return false;
                 }
+                configuration.projectRoots.Push(item.AsText());
             }
         }
         if (!configuration.devecoHome.IsEmpty()) {
@@ -547,18 +791,19 @@ bool LoadConfiguration(const String& configurationFile, const ConfigurationEnvir
     }
 
     if (configuration.projectRoots.IsEmpty()) {
-        const String normalizedDirectory = NormalizePath(environment.CurrentDirectory());
-        if (!normalizedDirectory.IsEmpty() && !ParentOf(normalizedDirectory).IsEmpty()) {
-            bool insideSystemRoot = false;
-            const String systemRootText = environment.Variable(String("SystemRoot"));
-            const String normalizedSystemRoot = NormalizePath(systemRootText);
-            if (!normalizedSystemRoot.IsEmpty() && IsPathInside(normalizedDirectory, normalizedSystemRoot)) {
-                insideSystemRoot = true;
-            }
-            if (!insideSystemRoot) {
-                configuration.projectRoots.Push(normalizedDirectory);
-            }
+        const String current = NormalizePath(environment.CurrentDirectory());
+        const String real = ResolveRealPath(current);
+        if (IsSafeDefault(current, environment) && IsSafeDefault(real, environment)) {
+            configuration.projectRoots.Push(current);
+            configuration.boundProjectRoots.Push(real);
         }
+    } else {
+        for (const String& root : configuration.projectRoots) {
+            configuration.boundProjectRoots.Push(BindRoot(root));
+        }
+    }
+    if (!configuration.cacheRoot.IsEmpty()) {
+        configuration.boundCacheRoot = BindRoot(configuration.cacheRoot);
     }
 
     if (!configuration.allowSystemDrive) {

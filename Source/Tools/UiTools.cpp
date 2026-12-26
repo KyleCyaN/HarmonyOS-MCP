@@ -72,11 +72,16 @@ void AppendNodeLine(const UiNode& node, size_t indentation, String& line) {
     }
 }
 
-bool IsShownWindow(const WindowEntry& window, bool all) {
+bool IsShownWindow(const WindowEntry& window, bool all, const String& app, int64_t windowId) {
+    if ((!app.IsEmpty() && app != window.bundleName) || (windowId != 0 && windowId != window.windowId)) {
+        return false;
+    }
     if (all) {
         return true;
     }
-    return window.layer >= 0 && !window.name.StartsWith(String("SCB"));
+    const bool system = window.name.StartsWith("SCB") &&
+        (window.bundleName.IsEmpty() || window.bundleName == "com.ohos.sceneboard");
+    return window.layer >= 0 && HasSize(window.area) && (!system || !app.IsEmpty() || windowId != 0);
 }
 
 // Highest layer first, equal layers keep their order.
@@ -130,11 +135,11 @@ public:
             "Shows the controls on the screen with text, id, position and state, or lists the windows. Positions are screen pixels for ui_action.",
             "{\"type\":\"object\",\"properties\":{"
             "\"view\":{\"type\":\"string\",\"enum\":[\"controls\",\"windows\"],\"description\":\"Default controls.\"},"
-            "\"app\":{\"type\":\"string\",\"maxLength\":128,\"description\":\"Only windows of this bundle name.\"},"
+            "\"app\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"Only windows of this bundle name.\"},"
             "\"windowId\":{\"type\":\"integer\",\"minimum\":1},"
             "\"all\":{\"type\":\"boolean\",\"description\":\"Also show layout containers and hidden windows. Default false.\"},"
             "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":3000,\"description\":\"Largest number of controls. Default 300.\"},"
-            "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
+            "\"device\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
             "},\"additionalProperties\":false}");
         description.readOnly = true;
         return description;
@@ -145,6 +150,9 @@ public:
             return ToolResult::Failure(String("The configuration is not available."));
         }
         const String view = arguments.GetText(String("view"), String("controls"));
+        if (HasEmptyUiArgument(arguments)) {
+            return ToolResult::Failure("Omit unused UI filters instead of supplying empty values.");
+        }
         const String app = ReadApp(arguments);
         if (!app.IsEmpty() && !IsValidBundleName(app)) {
             return ToolResult::Failure(String("The name of the app is not valid: ") + app);
@@ -152,19 +160,19 @@ public:
         const int64_t windowId = ReadWindowId(arguments);
         const bool all = arguments.GetBoolean(String("all"), false);
         const int64_t limit = arguments.GetInteger(String("limit"), 300);
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         const UiInspector inspector(client, serial);
         if (view == String("windows")) {
             Array<WindowEntry> windows;
-            if (!inspector.ReadWindows(windows, problem)) {
+            if (!inspector.ReadWindowsWithin(windows, problem, 0, true)) {
                 return ToolResult::Failure(problem);
             }
-            return ReadWindowsAnswer(serial, windows, all);
+            return ReadWindowsAnswer(serial, windows, app, windowId, all);
         }
         Array<UiNode> nodes;
         if (!inspector.ReadTree(app, windowId, nodes, problem)) {
@@ -205,10 +213,11 @@ private:
         return ToolResult::SuccessWithData(data);
     }
 
-    static ToolResult ReadWindowsAnswer(const String& serial, const Array<WindowEntry>& windows, bool all) {
+    static ToolResult ReadWindowsAnswer(const String& serial, const Array<WindowEntry>& windows,
+                                        const String& app, int64_t windowId, bool all) {
         Array<size_t> shown;
         for (size_t i = 0; i < windows.Count(); ++i) {
-            if (IsShownWindow(windows[i], all)) {
+            if (IsShownWindow(windows[i], all, app, windowId)) {
                 shown.Push(i);
             }
         }
@@ -222,7 +231,8 @@ private:
             entry.SetText(String("app"), window.bundleName);
             entry.SetInteger(String("processId"), window.processId);
             entry.SetInteger(String("layer"), window.layer);
-            entry.SetBoolean(String("focused"), window.focused);
+            entry.SetBoolean("rawFocused", window.focused);
+            entry.SetBoolean("focused", window.focused && window.layer >= 0 && HasSize(window.area));
             entry.Set(String("area"), MakeAreaArray(window.area.left, window.area.top, window.area.right, window.area.bottom));
             list.Push(Move(entry));
         }
@@ -239,24 +249,28 @@ public:
         ToolDescription description = MakeToolDescription(
             "ui_screenshot",
             "Take a screenshot",
-            "Takes a picture of the screen, of one window or of an area. Can also save it to a file.",
+            "Captures the screen or a visible window or area by cropping the display. System overlays may appear. Can also save it to a file.",
             "{\"type\":\"object\",\"properties\":{"
-            "\"app\":{\"type\":\"string\",\"maxLength\":128,\"description\":\"Only windows of this bundle name.\"},"
+            "\"app\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"Only windows of this bundle name.\"},"
             "\"windowId\":{\"type\":\"integer\",\"minimum\":1},"
             "\"area\":{\"type\":\"array\",\"items\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":100000},\"minItems\":4,\"maxItems\":4,\"description\":\"[left, top, right, bottom] in screen pixels.\"},"
             "\"longestSide\":{\"type\":\"integer\",\"minimum\":100,\"maximum\":8000,\"description\":\"Scale the picture down to this size. Default 1400.\"},"
             "\"format\":{\"type\":\"string\",\"enum\":[\"jpeg\",\"png\"],\"description\":\"Default jpeg.\"},"
             "\"saveTo\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Also write the picture to this absolute path inside of an allowed project directory.\"},"
             "\"overwrite\":{\"type\":\"boolean\",\"description\":\"Replace an existing file. Default false.\"},"
-            "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
+            "\"device\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
             "},\"additionalProperties\":false}");
         description.readOnly = false;
+        description.destructive = true;  // overwrite=true can replace an existing file.
         return description;
     }
 
     ToolResult Execute(const JsonValue& arguments, const ToolContext& context) override {
         if (context.configuration == nullptr) {
             return ToolResult::Failure(String("The configuration is not available."));
+        }
+        if (HasEmptyUiArgument(arguments)) {
+            return ToolResult::Failure("Omit unused UI filters instead of supplying empty values.");
         }
         const String app = ReadApp(arguments);
         if (!app.IsEmpty() && !IsValidBundleName(app)) {
@@ -322,10 +336,10 @@ public:
                 return ToolResult::Failure(String("The extension of saveTo does not fit the format."));
             }
         }
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         CaptureChoice choice;
@@ -344,10 +358,10 @@ public:
             return ToolResult::Failure(problem);
         }
         if (!resolvedPath.IsEmpty()) {
-            uint32_t systemError = 0;
-            if (!CreateDirectories(ParentOf(resolvedPath), systemError)
-                || !WriteWholeFile(resolvedPath, result.bytes, systemError)) {
-                return ToolResult::Failure(String("The picture could not be written: ") + DescribeSystemError(systemError));
+            ProtectedOutputDirectory output;
+            if (!output.Open(*context.configuration, ParentOf(resolvedPath), problem) ||
+                !output.Write(resolvedPath, result.bytes, overwrite, problem)) {
+                return ToolResult::Failure(problem);
             }
         }
         JsonValue data = JsonValue::NewObject();
@@ -379,15 +393,15 @@ public:
             "Wait for a control",
             "Waits until a control appears on the screen or disappears from it.",
             "{\"type\":\"object\",\"properties\":{"
-            "\"text\":{\"type\":\"string\",\"maxLength\":500,\"description\":\"Whole text of the control.\"},"
-            "\"contains\":{\"type\":\"string\",\"maxLength\":500,\"description\":\"Part of the text, description or hint, ignoring case.\"},"
-            "\"id\":{\"type\":\"string\",\"maxLength\":200,\"description\":\"Id of the control in the source code.\"},"
-            "\"type\":{\"type\":\"string\",\"maxLength\":100,\"description\":\"Type of the control, for example Button.\"},"
-            "\"app\":{\"type\":\"string\",\"maxLength\":128,\"description\":\"Only windows of this bundle name.\"},"
+            "\"text\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":500,\"description\":\"Whole text of the control.\"},"
+            "\"contains\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":500,\"description\":\"Part of the text, description or hint, ignoring case.\"},"
+            "\"id\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":200,\"description\":\"Id of the control in the source code.\"},"
+            "\"type\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":100,\"description\":\"Type of the control, for example Button.\"},"
+            "\"app\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"Only windows of this bundle name.\"},"
             "\"windowId\":{\"type\":\"integer\",\"minimum\":1},"
             "\"state\":{\"type\":\"string\",\"enum\":[\"appears\",\"disappears\"],\"description\":\"Default appears.\"},"
             "\"timeoutSeconds\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"description\":\"Default 15.\"},"
-            "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
+            "\"device\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
             "},\"additionalProperties\":false}");
         description.readOnly = true;
         return description;
@@ -405,22 +419,25 @@ public:
         if (!HasCondition(selector)) {
             return ToolResult::Failure(String("Give at least one of text, contains, id and type."));
         }
+        if (HasEmptyUiArgument(arguments)) {
+            return ToolResult::Failure("Omit unused UI filters instead of supplying empty values.");
+        }
         const String app = ReadApp(arguments);
         if (!app.IsEmpty() && !IsValidBundleName(app)) {
             return ToolResult::Failure(String("The name of the app is not valid: ") + app);
         }
         const int64_t windowId = ReadWindowId(arguments);
         const bool looksForDisappear = arguments.GetText(String("state"), String("appears")) == String("disappears");
-        const int64_t timeoutSeconds = arguments.GetInteger(String("timeoutSeconds"), 15);
-        const HdcClient client(*context.configuration, context.cancellation);
+        const uint32_t timeoutSeconds = static_cast<uint32_t>(arguments.GetInteger("timeoutSeconds", 15));
+        const uint64_t start = GetTickCount64();
+        const uint32_t timeoutMilliseconds = timeoutSeconds * 1000;
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText("device"), serial, problem, timeoutMilliseconds < 15000 ? timeoutMilliseconds : 15000)) {
             return ToolResult::Failure(problem);
         }
         const UiInspector inspector(client, serial);
-        const uint64_t start = GetTickCount64();
-        const uint64_t timeoutMilliseconds = static_cast<uint64_t>(timeoutSeconds) * 1000;
         bool hasLooked = false;
         bool wasEmpty = false;
         while (true) {
@@ -428,7 +445,10 @@ public:
             const uint32_t remaining = elapsed < timeoutMilliseconds ? static_cast<uint32_t>(timeoutMilliseconds - elapsed) : 0;
             Array<UiNode> nodes;
             bool busy = false;
-            if (inspector.ReadTreeWithin(app, windowId, remaining, nodes, problem, busy)) {
+            if (remaining > 0 && inspector.ReadTreeWithin(app, windowId, remaining, nodes, problem, busy, start + timeoutMilliseconds)) {
+                if (GetTickCount64() - start > timeoutMilliseconds) {
+                    return ToolResult::Failure("The control tree arrived after the timeout.");
+                }
                 hasLooked = true;
                 wasEmpty = nodes.IsEmpty();
                 const Array<size_t> found = FindNodes(nodes, selector);
@@ -447,24 +467,28 @@ public:
                     }
                     return ToolResult::SuccessWithData(data);
                 }
-            } else if (!busy) {
+            } else if (remaining > 0 && !busy &&
+                       (GetTickCount64() - start < timeoutMilliseconds || (context.cancellation && context.cancellation->IsSignaled()))) {
                 return ToolResult::Failure(problem);
             }
             if (GetTickCount64() - start >= timeoutMilliseconds) {
+                const char* unit = timeoutSeconds == 1 ? "second" : "seconds";
                 if (!hasLooked) {
-                    return ToolResult::Failure(String::Format("The control tree could not be read within %d seconds. ",
-                        static_cast<int>(timeoutSeconds)) + problem);
+                    return ToolResult::Failure(String::Format("The control tree could not be read within %d %s. ",
+                        static_cast<int>(timeoutSeconds), unit) + problem);
                 }
-                String message = String::Format("The control did not %s within %d seconds.",
+                String message = String::Format("The control did not %s within %d %s.",
                     looksForDisappear ? "disappear" : "appear",
-                    static_cast<int>(timeoutSeconds));
+                    static_cast<int>(timeoutSeconds), unit);
                 if (wasEmpty) {
                     message.Append(" ");
                     message.Append(DescribeEmptyTree(app, windowId));
                 }
                 return ToolResult::Failure(message);
             }
-            if (!PauseFor(context.cancellation, 400)) {
+            const uint64_t spent = GetTickCount64() - start;
+            const uint32_t rest = spent < timeoutMilliseconds ? timeoutMilliseconds - static_cast<uint32_t>(spent) : 0;
+            if (!PauseFor(context.cancellation, rest < 400 ? rest : 400)) {
                 return ToolResult::Failure(String("The operation was cancelled."));
             }
         }

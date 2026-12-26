@@ -5,6 +5,7 @@
 #include "FakeDeveco.h"
 #include "ToolTestSupport.h"
 #include "Tools/DeviceTransferTools.h"
+#include "Tools/ToolSupport.h"
 
 namespace HarmonyMcp {
 
@@ -39,6 +40,15 @@ void WriteFileContent(const String& path, const char* content) {
 }
 
 }  // namespace
+
+TEST_CASE(DevicePullDescribesExistingDirectoryContainer) {
+    const ToolDescription description = CreateDeviceFileTool()->Describe();
+    const JsonValue* properties = description.inputSchema.Find("properties");
+    REQUIRE(properties != nullptr && properties->Find("localPath") != nullptr);
+    const String text = properties->Find("localPath")->GetText("description");
+    CHECK(text.Contains("container"));
+    CHECK(text.Contains("basename"));
+}
 
 TEST_CASE(DevicePush) {
     FakeDeveco fake("DevicePush");
@@ -101,7 +111,7 @@ TEST_CASE(DevicePull) {
     const String targetFile = JoinPath(newDirectory, String("b.txt"));
     uint32_t removeError = 0;
     RemoveFile(targetFile, removeError);
-    const String rules = MakeRulesWithList(MakeRule("file recv", "FileTransfer finish, Size:4, File count = 1, time:10ms rate:0.4kB/s"));
+    const String rules = MakeRulesWithList(R"json({"match":"file recv","output":"FileTransfer finish","receiveContent":"data"})json");
     fake.SetHdcRules(rules.Data());
 
     JsonValue arguments = JsonValue::NewObject();
@@ -130,6 +140,13 @@ TEST_CASE(DevicePull) {
     overwriteArguments.SetBoolean(String("overwrite"), true);
     const ToolResult overwriteResult = CallTool(CreateDeviceFileTool(), overwriteArguments.Serialize().Data(), &fake.Settings(), nullptr);
     CHECK(!overwriteResult.IsError());
+    String bytes;
+    REQUIRE(ReadWholeFile(existingFile, 64, bytes, removeError));
+    CHECK_TEXT(bytes.Data(), "data");
+    fake.SetHdcRules(MakeRulesWithList(R"json({"match":"file recv","output":"failed","receiveContent":"partial"})json").Data());
+    CHECK(CallTool(CreateDeviceFileTool(), overwriteArguments.Serialize().Data(), &fake.Settings(), nullptr).IsError());
+    REQUIRE(ReadWholeFile(existingFile, 64, bytes, removeError));
+    CHECK_TEXT(bytes.Data(), "data");
 
     JsonValue parentArguments = JsonValue::NewObject();
     parentArguments.SetText(String("action"), String("pull"));
@@ -139,6 +156,57 @@ TEST_CASE(DevicePull) {
     const ToolResult parentResult = CallTool(CreateDeviceFileTool(), parentArguments.Serialize().Data(), &fake.Settings(), nullptr);
     CHECK(parentResult.IsError());
     CHECK_TEXT(TextOf(parentResult).Data(), "devicePath must name a file or a directory.");
+}
+
+TEST_CASE(DevicePullDirectoryPreservesExistingTree) {
+    FakeDeveco fake("DevicePullDirectory");
+    REQUIRE(fake.IsReady());
+    const String parent = fake.Settings().projectRoots[0];
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(parent, error));
+    JsonValue arguments = JsonValue::NewObject();
+    arguments.SetText("action", "pull");
+    arguments.SetText("localPath", parent);
+    arguments.SetText("devicePath", "/data/local/tmp/tree");
+    arguments.SetBoolean("overwrite", true);
+    const String request = arguments.Serialize();
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"file recv","output":"[Fail]partial","receiveDirectory":true,"receiveContent":"partial"})").Data());
+    CHECK(CallTool(CreateDeviceFileTool(), request.Data(), &fake.Settings(), nullptr).IsError());
+    Array<DirectoryEntry> entries;
+    REQUIRE(ListDirectory(parent, entries, error));
+    CHECK(entries.IsEmpty());
+
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"file recv","output":"FileTransfer finish","receiveDirectory":true,"receiveContent":"original"})").Data());
+    REQUIRE(!CallTool(CreateDeviceFileTool(), request.Data(), &fake.Settings(), nullptr).IsError());
+    REQUIRE(ListDirectory(parent, entries, error));
+    REQUIRE(entries.Count() == 1);
+    CHECK(entries[0].name == "tree" && entries[0].isDirectory);
+    const ToolResult conflict = CallTool(CreateDeviceFileTool(), request.Data(), &fake.Settings(), nullptr);
+    CHECK(conflict.IsError());
+    CHECK(TextOf(conflict).Contains("existing directory cannot be replaced"));
+    CHECK(!LastCallLine(fake).Contains("file recv"));
+    String original;
+    REQUIRE(ReadWholeFile(JoinPath(parent, "tree\\nested\\data.txt"), 64, original, error));
+    CHECK_TEXT(original.Data(), "original");
+}
+
+TEST_CASE(DevicePullNeverStagesBesideMissingAllowedRoot) {
+    FakeDeveco fake("DevicePullMissingRoot");
+    REQUIRE(fake.IsReady());
+    const String parent = JoinPath(fake.ScratchDirectory(), "unapproved-parent");
+    const String root = JoinPath(parent, "missing-root");
+    fake.Settings().projectRoots[0] = root;
+    REQUIRE(!DirectoryExists(parent));
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"file recv","output":"FileTransfer finish","receiveContent":"data"})").Data());
+    JsonValue arguments = JsonValue::NewObject();
+    arguments.SetText("action", "pull");
+    arguments.SetText("localPath", root);
+    arguments.SetText("devicePath", "/data/local/tmp/file.txt");
+    const ToolResult denied = CallTool(CreateDeviceFileTool(), arguments.Serialize().Data(), &fake.Settings(), nullptr);
+    CHECK(denied.IsError());
+    CHECK(TextOf(denied).Contains("outside of the allowed project directories"));
+    CHECK(!DirectoryExists(parent));
+    CHECK(!LastCallLine(fake).Contains("file recv"));
 }
 
 TEST_CASE(DevicePullFails) {
@@ -158,6 +226,15 @@ TEST_CASE(DevicePullFails) {
     const ToolResult result = CallTool(CreateDeviceFileTool(), arguments.Serialize().Data(), &fake.Settings(), nullptr);
     CHECK(result.IsError());
     CHECK(TextOf(result).StartsWith(String("hdc: Error opening file")));
+}
+
+TEST_CASE(DeviceForwardDeclaresExposureAndRemovalRisk) {
+    const ToolDescription description = CreateDeviceForwardTool()->Describe();
+    CHECK(description.destructive);
+    CHECK(description.openWorld);
+    CHECK(!description.readOnly);
+    CHECK(description.description.Contains("expose"));
+    CHECK(description.description.Contains("interrupt"));
 }
 
 TEST_CASE(DeviceForwardList) {
@@ -190,6 +267,30 @@ TEST_CASE(DeviceForwardList) {
     const JsonValue* emptyList = emptyData.Find(String("rules"));
     REQUIRE(emptyList != nullptr);
     CHECK_INTEGER(emptyList->Count(), 0);
+}
+
+TEST_CASE(DeviceForwardRespectsDeviceLockExceptForList) {
+    FakeDeveco fake("DeviceForwardLock");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(MakeRulesWithList(MakeRule("fport ls", "[Empty]\n")).Data());
+    SystemLock held(DeviceLockName("127.0.0.1:5555"));
+    REQUIRE(held.Lock(0, nullptr) == LockOutcome::Locked);
+    JobManager jobs;
+    // Run calls on a worker because a Windows mutex can be acquired recursively on its own thread.
+    const char* const changes[] = {
+        R"({"action":"add","direction":"reverse","hostPort":18080,"devicePort":8080})",
+        R"({"action":"remove","hostPort":18080,"devicePort":8080})"
+    };
+    for (const char* change : changes) {
+        const ToolResult answer = CallTool(WithBackgroundWait(CreateDeviceForwardTool), change, &fake.Settings(), &jobs);
+        CHECK(answer.IsError());
+        CHECK(TextOf(answer).Contains("Cannot reserve the device"));
+        CHECK(LastCallLine(fake).Contains("list targets"));
+    }
+    CHECK_INTEGER(fake.HdcCalls().Count(), 2);
+    const ToolResult list = CallTool(WithBackgroundWait(CreateDeviceForwardTool), R"({"action":"list"})", &fake.Settings(), &jobs);
+    CHECK(!list.IsError());
+    CHECK(LastCallLine(fake).Contains("fport ls"));
 }
 
 TEST_CASE(DeviceForwardAdd) {
@@ -268,11 +369,34 @@ TEST_CASE(DeviceShellOff) {
     CHECK_INTEGER(fake.HdcCalls().Count(), 0);
 }
 
+TEST_CASE(DeviceShellSeparatesFailTextFromTransportFailure) {
+    FakeDeveco fake("DeviceShellFailText");
+    REQUIRE(fake.IsReady());
+    fake.Settings().allowDeviceShell = true;
+    const char* const request = R"({"command":"echo '[Fail] example'"})";
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"shell","output":"[Fail] example\n","shellExitCode":0})").Data());
+    const ToolResult echoed = CallTool(CreateDeviceShellTool(), request, &fake.Settings(), nullptr);
+    REQUIRE(!echoed.IsError());
+    CHECK_TEXT(DataOf(echoed).GetText("output").Data(), "[Fail] example\n");
+    CHECK_INTEGER(DataOf(echoed).GetInteger("exitCode", -1), 0);
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"shell","output":"[Fail] transport failed"})").Data());
+    const ToolResult absent = CallTool(CreateDeviceShellTool(), request, &fake.Settings(), nullptr);
+    CHECK(absent.IsError());
+    CHECK(TextOf(absent).Contains("transport failed"));
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"shell","output":"[Fail] example","errorOutput":"[Fail] disconnected","shellExitCode":0})").Data());
+    const ToolResult disconnected = CallTool(CreateDeviceShellTool(), request, &fake.Settings(), nullptr);
+    CHECK(disconnected.IsError());
+    CHECK(TextOf(disconnected).Contains("disconnected"));
+    CHECK(!TextOf(disconnected).Contains("harmonyMcpExit-"));
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"shell","output":"[Fail] example","exitCode":2,"shellExitCode":0})").Data());
+    CHECK(CallTool(CreateDeviceShellTool(), request, &fake.Settings(), nullptr).IsError());
+}
+
 TEST_CASE(DeviceShellRuns) {
     FakeDeveco fake("DeviceShellRuns");
     REQUIRE(fake.IsReady());
     fake.Settings().allowDeviceShell = true;
-    const String rules = MakeRulesWithList(MakeRule("shell", "one\ntwo\nharmonyMcpExit=3\n"));
+    const String rules = MakeRulesWithList(R"({"match":"shell","output":"one\ntwo\n","shellExitCode":3})");
     fake.SetHdcRules(rules.Data());
 
     JsonValue arguments = JsonValue::NewObject();
@@ -281,7 +405,21 @@ TEST_CASE(DeviceShellRuns) {
     CHECK(!result.IsError());
     const JsonValue data = DataOf(result);
     CHECK_INTEGER(data.GetInteger(String("exitCode"), -1), 3);
-    CHECK_TEXT(data.GetText(String("output")).Data(), "one\ntwo");
+    CHECK_TEXT(data.GetText(String("output")).Data(), "one\ntwo\n");
+
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"shell","output":"harmonyMcpExit=9\r\nlast","shellExitCode":0})").Data());
+    arguments.SetText("command", "printf 'harmonyMcpExit=9\\r\\nlast'");
+    const ToolResult noNewline = CallTool(CreateDeviceShellTool(), arguments.Serialize().Data(), &fake.Settings(), nullptr);
+    REQUIRE(!noNewline.IsError());
+    CHECK_INTEGER(DataOf(noNewline).GetInteger("exitCode", -1), 0);
+    CHECK_TEXT(DataOf(noNewline).GetText("output").Data(), "harmonyMcpExit=9\r\nlast");
+
+    fake.SetHdcRules(MakeRulesWithList(R"({"match":"shell","shellExitCode":1})").Data());
+    arguments.SetText("command", "false");
+    const ToolResult empty = CallTool(CreateDeviceShellTool(), arguments.Serialize().Data(), &fake.Settings(), nullptr);
+    REQUIRE(!empty.IsError());
+    CHECK_INTEGER(DataOf(empty).GetInteger("exitCode", -1), 1);
+    CHECK(DataOf(empty).GetText("output").IsEmpty());
 
     const String plainRules = MakeRulesWithList(MakeRule("shell", "only\n"));
     fake.SetHdcRules(plainRules.Data());

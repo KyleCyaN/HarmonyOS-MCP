@@ -111,6 +111,16 @@ const char* const deviceProblemText =
 
 }  // namespace
 
+TEST_CASE(DeviceReportRejectsOverwrittenOrLateTestName) {
+    const String passed = "OHOS_REPORT_STATUS: test=ok\nOHOS_REPORT_STATUS_CODE: 1\nOHOS_REPORT_STATUS_CODE: 0\n"
+        "OHOS_REPORT_RESULT: stream=Tests run: 1, Failure: 0, Error: 0, Pass: 1, Ignore: 0\n"
+        "OHOS_REPORT_CODE: 0\nTestFinished-ResultCode: 0\n";
+    REQUIRE(ParseDeviceTestReport(passed).problem.IsEmpty());
+    const String stray = "OHOS_REPORT_STATUS: test=unfinished\n";
+    CHECK(!ParseDeviceTestReport(stray + passed).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(passed + stray).problem.IsEmpty());
+}
+
 TEST_CASE(TestReportLocal) {
     const TestReport report = ParseLocalTestReport(String(localReportText));
     REQUIRE(report.cases.Count() == 4);
@@ -146,6 +156,128 @@ TEST_CASE(TestReportLocal) {
     CHECK_TEXT(fourth.suite.Data(), "SecondSuite");
     CHECK_TEXT(fourth.name.Data(), "slow");
     CHECK_TEXT(fourth.outcome.Data(), "passed");
+}
+
+TEST_CASE(LocalReportRejectsResultAfterSummary) {
+    const TestReport report = ParseLocalTestReport(
+        "class=A\ntest=one\nTests run: 1, Failure: 0, Error: 0, Pass: 1, Ignore: 0\nresult=Success\n");
+    CHECK(!report.problem.IsEmpty());
+    CHECK(!report.finished);
+}
+
+TEST_CASE(TestReportRejectsOrphanedLocalResults) {
+    const TestReport extra = ParseLocalTestReport("class=Demo\ntest=one\nresult=Pass\nresult=Failure\n");
+    CHECK(!extra.problem.IsEmpty());
+    const TestReport late = ParseLocalTestReport("Tests run: 1, Failure: 0, Error: 0, Ignore: 0\ntest=one\nresult=Pass\n");
+    CHECK(!late.problem.IsEmpty());
+}
+
+TEST_CASE(TestReportLocalRejectsOversizedSuiteName) {
+    String suite("用");
+    while (suite.Length() < 4096) {
+        suite.AppendCharacter('s');
+    }
+    const String records = "\ntest=one\nresult=Success\ntest=two\nresult=Success\n"
+                           "Tests run: 2, Failure: 0, Error: 0, Pass: 2, Ignore: 0\n";
+    const TestReport accepted = ParseLocalTestReport("class=" + suite + records);
+    CHECK(accepted.problem.IsEmpty());
+    REQUIRE(accepted.cases.Count() == 2);
+    CHECK(accepted.cases[1].suite == suite);
+
+    suite.AppendCharacter('x');
+    const TestReport rejected = ParseLocalTestReport("class=" + suite + records);
+    CHECK(!rejected.problem.IsEmpty());
+    CHECK(rejected.cases.IsEmpty());
+}
+
+TEST_CASE(TestReportRejectsInconsistentSummary) {
+    const String ok = "class=A\ntest=one\nresult=Success\n";
+    CHECK(!ParseLocalTestReport(ok + "Tests run: 2, Failure: 1, Pass: 1\n").problem.IsEmpty());
+    CHECK(!ParseLocalTestReport(ok + "Tests run: 1, Failure: 1, Pass: 0\n").problem.IsEmpty());
+    CHECK(!ParseLocalTestReport(ok + "Tests run: 1\nTests run: 1\n").problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport("TestFinished-ResultCode: -1\n").problem.IsEmpty());
+}
+
+TEST_CASE(TestReportDeviceRejectsIncompleteOrContradictorySummary) {
+    const String record =
+        "OHOS_REPORT_STATUS: class=S\nOHOS_REPORT_STATUS: test=ok\n"
+        "OHOS_REPORT_STATUS_CODE: 1\nOHOS_REPORT_STATUS_CODE: 0\n";
+    const String prefix = record + "OHOS_REPORT_RESULT: stream=Tests run: ";
+    const String summary = "1, Failure: 0, Error: 0, Pass: 1, Ignore: 0";
+    const String finish = "\nTestFinished-ResultCode: 0\n";
+    CHECK(ParseDeviceTestReport(prefix + summary + finish).problem.IsEmpty());
+    CHECK(ParseDeviceTestReport(prefix + summary + ", SkipSpec: 1" + finish).problem.IsEmpty());
+    const char* const invalid[] = {
+        "2, Failure: 1, Error: 0, Pass: 1, Ignore: 0",
+        "1, Failure: 1, Error: 0, Pass: 0, Ignore: 0",
+        "1, Failure: 0, Error: 1, Pass: 1, Ignore: 0",
+        "1, Failure: 0, Error: 0, Pass: 1, Ignore: 1",
+        "1, Failure: 0, Error: 0, Pass: 2, Ignore: 0",
+        "1, Failure: 0, Error: 0, Pass: 1",
+        "1, Failure: 0, Error: 0, Pass: 1, Ignore: 0, Failure: 0",
+        "1, Failure: ?, Error: 0, Pass: 1, Ignore: 0"
+    };
+    for (const char* counts : invalid) {
+        CHECK(!ParseDeviceTestReport(prefix + counts + finish).problem.IsEmpty());
+    }
+    CHECK(!ParseDeviceTestReport(prefix + summary + "\nOHOS_REPORT_RESULT: stream=Tests run: " + summary + finish).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(prefix + summary + "\nOHOS_REPORT_CODE: -1" + finish).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(prefix + summary).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(prefix + summary + "\nTestFinished-ResultCode: invalid\n").problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(prefix + summary + finish + finish).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport("OHOS_REPORT_STATUS_CODE: -2\n" + prefix + summary + finish).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(prefix.Replace("test=ok", "test=ok\nOHOS_REPORT_STATUS_CODE: 1") + summary + finish).problem.IsEmpty());
+    CHECK(!ParseDeviceTestReport(prefix.Replace("STATUS_CODE: 0", "STATUS: test=other\nOHOS_REPORT_STATUS_CODE: 0")
+                                 + summary + finish).problem.IsEmpty());
+}
+
+TEST_CASE(TestReportDeviceCountsIgnoredAndErrorSeparately) {
+    const TestReport report = ParseDeviceTestReport(
+        "OHOS_REPORT_STATUS: class=S\nOHOS_REPORT_STATUS: test=skipped\n"
+        "OHOS_REPORT_STATUS_CODE: 1\nOHOS_REPORT_STATUS_CODE: -3\n"
+        "OHOS_REPORT_STATUS: test=error\nOHOS_REPORT_STATUS_CODE: 1\nOHOS_REPORT_STATUS_CODE: -1\n"
+        "OHOS_REPORT_RESULT: stream=Tests run: 2, Error: 1, Failure: 0, Ignore: 1, Pass: 0\n"
+        "OHOS_REPORT_CODE: 0\nTestFinished-ResultCode: 0\n");
+    CHECK(report.problem.IsEmpty());
+    CHECK_INTEGER(report.ignoredCount, 1);
+    CHECK_INTEGER(report.failedCount, 1);
+    CHECK_INTEGER(report.passedCount, 0);
+}
+
+TEST_CASE(TestReportDeviceSuiteErrorsSurvivePassingSummary) {
+    const String passed =
+        "OHOS_REPORT_STATUS: class=S\nOHOS_REPORT_STATUS: test=ok\n"
+        "OHOS_REPORT_STATUS_CODE: 1\nOHOS_REPORT_STATUS_CODE: 0\n"
+        "OHOS_REPORT_STATUS: class=S\n";
+    const String duration = "OHOS_REPORT_STATUS: suiteconsuming=4\n";
+    const String summary =
+        "OHOS_REPORT_RESULT: stream=Tests run: 1, Failure: 0, Error: 0, Pass: 1, Ignore: 0\n"
+        "OHOS_REPORT_CODE: 0\nOHOS_REPORT_STATUS: taskconsuming=4\nTestFinished-ResultCode: 0\n";
+    const TestReport after = ParseDeviceTestReport(
+        passed + duration + "OHOS_REPORT_STATUS: cleanup failed, error in afterAll function\n" + summary);
+    CHECK(after.finished);
+    CHECK_INTEGER(after.passedCount, 1);
+    CHECK(after.problem.Contains("suite S"));
+    CHECK(after.problem.Contains("cleanup failed, error in afterAll function"));
+    const TestReport multiline = ParseDeviceTestReport(
+        passed + duration + "OHOS_REPORT_STATUS: expected=ok\nreceived=bad, error in afterAll function\n" + summary);
+    CHECK(multiline.problem.Contains("expected=ok"));
+    CHECK(multiline.problem.Contains("error in afterAll function"));
+    CHECK(!ParseDeviceTestReport(passed + duration +
+        "OHOS_REPORT_STATUS: class=failed, error in afterAll function\n" + summary).problem.IsEmpty());
+    const char* const disguisedStarts[] = {"class=teardown", "currentWorkerName=worker1"};
+    for (const char* first : disguisedStarts) {
+        const TestReport disguised = ParseDeviceTestReport(passed + duration +
+            "OHOS_REPORT_STATUS: " + first + "\r\nfailed to release\r\nresource, error in afterAll function\r\n" + summary);
+        CHECK(disguised.problem.Contains("suite S"));
+        CHECK(disguised.problem.Contains(first));
+        CHECK(disguised.problem.Contains("error in afterAll function"));
+    }
+    const TestReport invalid = ParseDeviceTestReport(
+        passed + "OHOS_REPORT_STATUS: shortMsg=Promise(async, await) in describe is not allowed!\n" + duration + summary);
+    CHECK(invalid.problem.Contains("Promise(async, await)"));
+    CHECK(ParseDeviceTestReport(passed + duration + "OHOS_REPORT_STATUS: currentWorkerName=worker1\n" + summary).problem.IsEmpty());
+    CHECK(ParseDeviceTestReport(passed + duration + "OHOS_REPORT_STATUS: class=Parent\n" + duration + summary).problem.IsEmpty());
 }
 
 TEST_CASE(TestReportLocalUnfinished) {

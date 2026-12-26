@@ -56,6 +56,8 @@ public:
     bool GetBoolean(const String& name, bool fallback = false) const noexcept;
 
     String Serialize() const;        // one line, no spaces
+    // Returns an empty string on overflow. Even JSON null serializes to four bytes.
+    String SerializeWithin(size_t maximumBytes, bool pretty = false) const;
     String SerializePretty() const;  // two space indentation, "name": value
 
 private:
@@ -79,7 +81,13 @@ struct JsonParseError {
     String message;
 };
 
+struct JsonParseLimits {
+    size_t maximumValues = SIZE_MAX;           // includes containers and repeated object members
+    size_t maximumObjectMembers = SIZE_MAX;    // per object, before duplicate names are merged
+    bool rejectUnpairedSurrogates = false;
+};
+
 // Strict RFC 8259. On failure output is null and error is filled.
-bool ParseJson(const String& text, JsonValue& output, JsonParseError& error);
+bool ParseJson(const String& text, JsonValue& output, JsonParseError& error, const JsonParseLimits& limits = {});
 
 }  // namespace HarmonyMcp

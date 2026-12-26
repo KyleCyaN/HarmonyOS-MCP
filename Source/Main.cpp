@@ -1,4 +1,5 @@
 #include "App/Application.h"
+#include "Adapters/EmulatorCapture.h"
 
 #include "App/Configuration.h"
 #include "Core/WideString.h"
@@ -16,6 +17,9 @@ int wmain(int argumentCount, wchar_t** argumentValues) {
         arguments.Push(WideToUtf8(argumentValues[i], wcslen(argumentValues[i])));
     }
 
+    if (arguments.Count() == 5 && arguments[0] == "--internal-capture-frame") {
+        return EmulatorCapture::WriteFrame(arguments[1], arguments[2], arguments[3], arguments[4]);
+    }
     ApplicationOptions options;
     String problem;
     if (!ParseCommandLine(arguments, options, problem)) {

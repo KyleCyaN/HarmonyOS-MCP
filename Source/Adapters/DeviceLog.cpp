@@ -57,6 +57,39 @@ bool HasTime(const String& line) noexcept {
         && line[13] == ':' && line[16] == ':' && line[19] == '.';
 }
 
+// A scoped query must not return another process's records, even when hilog
+// accepts the filter but returns unfiltered output.
+bool MatchesProcessBatch(const String& line, const Array<int64_t>& ids, size_t offset) {
+    if (ids.IsEmpty()) {
+        return true;
+    }
+    size_t pos = 23;
+    while (pos < line.Length() && IsDigit(line[pos])) {
+        ++pos;
+    }
+    if (pos >= line.Length() || (line[pos] != ' ' && line[pos] != '\t')) {
+        return false;
+    }
+    while (pos < line.Length() && (line[pos] == ' ' || line[pos] == '\t')) {
+        ++pos;
+    }
+    const size_t start = pos;
+    while (pos < line.Length() && IsDigit(line[pos])) {
+        ++pos;
+    }
+    int64_t pid = 0;
+    if (pos >= line.Length() || (line[pos] != ' ' && line[pos] != '\t') ||
+        !line.Substring(start, pos - start).ParseInteger(pid)) {
+        return false;
+    }
+    for (size_t i = offset; i < ids.Count() && i - offset < maximumProcessIds; ++i) {
+        if (ids[i] == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 const char* LevelLetters(const String& level, int& minimumIndex) noexcept {
     for (size_t i = 0; i < levelCount; ++i) {
         if (level.Equals(levelNames[i], strlen(levelNames[i]))) {
@@ -149,13 +182,17 @@ bool ParseCrashName(const String& fileName, CrashEntry& entry) {
     return true;
 }
 
+bool CrashMatchesApp(const CrashEntry& entry, const String& app) {
+    return app.IsEmpty() || entry.processName == app || entry.processName.StartsWith(app + ":");
+}
+
 CrashReport ParseCrashText(const String& text, size_t maximumBytes) {
     CrashReport report;
     const size_t contentBytes = CharacterBoundary(text, maximumBytes);
     report.content = text.Substring(0, contentBytes);
     report.isCut = contentBytes < text.Length();
 
-    const Array<String> lines = text.SplitLines();
+    const Array<String> lines = report.content.SplitLines();
     bool hasReason = false;
     String errorName;
     String errorMessage;
@@ -212,13 +249,50 @@ DeviceLog::DeviceLog(const HdcClient& hdcClient, const String& deviceSerial) : c
 }
 
 bool DeviceLog::Read(const LogQuery& query, LogAnswer& answer, String& problem) const {
+    answer = LogAnswer();
+    problem.Clear();
+    // hilog accepts at most five PIDs. Keep one cutoff and one global limit across all batches.
+    String startTime;
+    LogAnswer combined;
+    for (size_t offset = 0; offset == 0 || offset < query.processIds.Count(); offset += maximumProcessIds) {
+        LogAnswer batch;
+        if (!ReadBatch(query, offset, startTime, batch, problem)) {
+            return false;
+        }
+        if (offset == 0) {
+            combined = Move(batch);
+            continue;
+        }
+        combined.matchCount += batch.matchCount;
+        combined.linesCut = combined.linesCut || batch.linesCut;
+        // Merge the two chronological tails. Each timestamp has 23 sortable characters.
+        Array<String> merged;
+        size_t left = 0;
+        size_t right = 0;
+        const size_t total = combined.lines.Count() + batch.lines.Count();
+        for (size_t i = 0; i < total; ++i) {
+            const bool takeLeft = right == batch.lines.Count() || (left < combined.lines.Count() &&
+                strncmp(combined.lines[left].Data(), batch.lines[right].Data(), 23) <= 0);
+            String& line = takeLeft ? combined.lines[left++] : batch.lines[right++];
+            if (total - i <= query.limit) {
+                merged.Push(Move(line));
+            }
+        }
+        combined.lines = Move(merged);
+    }
+    answer = Move(combined);
+    return true;
+}
+
+bool DeviceLog::ReadBatch(const LogQuery& query, size_t offset, String& startTime, LogAnswer& answer, String& problem) const {
     int minimumIndex = 0;
     if (LevelLetters(query.minimumLevel, minimumIndex) == nullptr) {
         problem = String("Unknown level: ") + query.minimumLevel;
         return false;
     }
     String command;
-    if (query.sinceSeconds > 0) {
+    const bool readClock = query.sinceSeconds > 0 && offset == 0;
+    if (readClock) {
         command.Append("date -d @$(( $(date +%s) - ");
         command.Append(String::FromInteger(query.sinceSeconds));
         command.Append(" )) '+%Y-%m-%d %H:%M:%S'; ");
@@ -240,8 +314,8 @@ bool DeviceLog::Read(const LogQuery& query, LogAnswer& answer, String& problem) 
     }
     if (!query.processIds.IsEmpty()) {
         command.Append(" -P ");
-        for (size_t i = 0; i < query.processIds.Count() && i < maximumProcessIds; ++i) {
-            if (i > 0) {
+        for (size_t i = offset; i < query.processIds.Count() && i - offset < maximumProcessIds; ++i) {
+            if (i > offset) {
                 command.Append(",");
             }
             command.Append(String::FromInteger(query.processIds[i]));
@@ -251,9 +325,13 @@ bool DeviceLog::Read(const LogQuery& query, LogAnswer& answer, String& problem) 
         command.Append(" -T ");
         command.Append(QuoteShellArgument(query.tag));
     }
-    const HdcOutcome outcome = client.Shell(serial, command, 30000);
+    const HdcOutcome outcome = client.ShellWithStatus(serial, command, 30000);
     if (!outcome.succeeded) {
         problem = outcome.problem;
+        return false;
+    }
+    if (outcome.shellExitCode != 0) {
+        problem = "Cannot confirm successful hilog execution.";
         return false;
     }
 
@@ -261,8 +339,7 @@ bool DeviceLog::Read(const LogQuery& query, LogAnswer& answer, String& problem) 
     answer.matchCount = 0;
     const Array<String> lines = outcome.output.SplitLines();
     size_t firstLine = 0;
-    String startTime;
-    if (query.sinceSeconds > 0) {
+    if (readClock) {
         startTime = lines.IsEmpty() ? String() : lines[0].Trim();
         if (startTime.Length() != 19) {
             problem = String("The clock of the device could not be read: ") + startTime;
@@ -288,11 +365,16 @@ bool DeviceLog::Read(const LogQuery& query, LogAnswer& answer, String& problem) 
         if (!needle.IsEmpty() && !text.ToLower().Contains(needle)) {
             return;
         }
+        answer.linesCut = answer.linesCut || text.Length() > maximumLineBytes;
         keptEntries.Push(CutLine(text));
     };
     for (size_t i = firstLine; i < lines.Count(); ++i) {
         const String& line = lines[i];
         if (HasTime(line)) {
+            if (!MatchesProcessBatch(line, query.processIds, offset)) {
+                problem = "Cannot confirm the requested process for every hilog entry.";
+                return false;
+            }
             if (hasEntry) {
                 keepEntry(entry);
             }
@@ -331,9 +413,13 @@ bool DeviceLog::Read(const LogQuery& query, LogAnswer& answer, String& problem) 
 }
 
 bool DeviceLog::ListCrashes(const String& processName, Array<CrashEntry>& entries, String& problem) const {
-    const HdcOutcome outcome = client.Shell(serial, String("ls -t ") + String(crashDirectory), 15000);
+    const HdcOutcome outcome = client.ShellWithStatus(serial, String("ls -t ") + String(crashDirectory), 15000);
     if (!outcome.succeeded) {
         problem = outcome.problem;
+        return false;
+    }
+    if (outcome.shellExitCode != 0) {
+        problem = "Cannot confirm successful listing of device crash files.";
         return false;
     }
     const String trimmed = outcome.output.Trim();
@@ -352,8 +438,7 @@ bool DeviceLog::ListCrashes(const String& processName, Array<CrashEntry>& entrie
         if (!ParseCrashName(line, entry)) {
             continue;
         }
-        if (!processName.IsEmpty() && entry.processName != processName
-            && !entry.processName.StartsWith(processName + String(":"))) {
+        if (!CrashMatchesApp(entry, processName)) {
             continue;
         }
         entries.Push(Move(entry));
@@ -362,6 +447,8 @@ bool DeviceLog::ListCrashes(const String& processName, Array<CrashEntry>& entrie
 }
 
 bool DeviceLog::ReadCrash(const String& fileName, size_t maximumBytes, CrashReport& report, String& problem) const {
+    report = CrashReport();
+    problem.Clear();
     CrashEntry entry;
     bool isValidName = ParseCrashName(fileName, entry) && fileName.Length() <= crashFileNameLimit;
     for (size_t i = 0; i < fileName.Length() && isValidName; ++i) {
@@ -373,20 +460,20 @@ bool DeviceLog::ReadCrash(const String& fileName, size_t maximumBytes, CrashRepo
         problem = String("This is not the name of a crash file: ") + fileName;
         return false;
     }
-    const String command = String("head -c 200000 ") + QuoteShellArgument(String(crashDirectory) + String("/") + fileName);
-    const HdcOutcome outcome = client.Shell(serial, command, 30000);
+    // One byte of lookahead distinguishes an exact fit from a truncated UTF-8 sequence.
+    const size_t limit = maximumBytes < maximumCrashFileBytes ? maximumBytes : maximumCrashFileBytes;
+    const String command = String::Format("head -c %zu ", limit + 1) + QuoteShellArgument(String(crashDirectory) + String("/") + fileName);
+    const HdcOutcome outcome = client.ShellWithStatus(serial, command, 30000);
     if (!outcome.succeeded) {
         problem = outcome.problem;
         return false;
     }
-    if (outcome.output.Substring(0, 300).Contains(String("No such file"))) {
-        problem = String("The crash file does not exist: ") + fileName;
+    if (outcome.shellExitCode != 0) {
+        problem = outcome.shellExitCode < 0 ? String("Could not verify the crash file read: ") + fileName
+            : String("Could not read the crash file: ") + fileName + " (exit " + String::FromInteger(outcome.shellExitCode) + ").";
         return false;
     }
-    report = ParseCrashText(outcome.output.Replace(String("\r\n"), String("\n")), maximumBytes);
-    if (outcome.output.Length() >= maximumCrashFileBytes) {
-        report.isCut = true;
-    }
+    report = ParseCrashText(outcome.output.Replace(String("\r\n"), String("\n")), limit);
     return true;
 }
 

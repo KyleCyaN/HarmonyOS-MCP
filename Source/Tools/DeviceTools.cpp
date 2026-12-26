@@ -207,6 +207,9 @@ public:
                 names.Push(String("const.ohos.fullname"));
                 names.Push(String("const.ohos.apiversion"));
                 const Array<String> values = ReadParameters(client, entry.serial, names);
+                if (context.cancellation && context.cancellation->IsSignaled()) {
+                    return ToolResult::Failure("The operation was cancelled.");
+                }
                 SetWhenPresent(object, "model", values[0]);
                 SetWhenPresent(object, "deviceType", values[1]);
                 SetWhenPresent(object, "systemVersion", values[2]);
@@ -234,6 +237,7 @@ public:
             "\"address\":{\"type\":\"string\",\"minLength\":3,\"maxLength\":128,\"description\":\"Address and port, for example 192.168.1.20:5555.\"},"
             "\"disconnect\":{\"type\":\"boolean\",\"description\":\"true removes the connection. Default false.\"}"
             "},\"required\":[\"address\"],\"additionalProperties\":false}");
+        description.destructive = true; // A disconnect can interrupt a live connection.
         description.idempotent = true;
         description.openWorld = true;
         return description;
@@ -246,6 +250,10 @@ public:
         const String address = arguments.GetText(String("address"));
         if (!IsValidSerial(address) || !address.Contains(String(":")) || address.Length() > maximumShellArgumentBytes) {
             return ToolResult::Failure(String("The address must have the form IP:PORT."));
+        }
+        SystemLock connection(DeviceLockName(address));
+        if (connection.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
         }
         const bool disconnect = arguments.GetBoolean(String("disconnect"), false);
         const HdcClient client(*context.configuration, context.cancellation);
@@ -308,8 +316,8 @@ public:
         }
         String serial;
         String problem;
-        const HdcClient client(*context.configuration, context.cancellation);
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        HdcClient client(*context.configuration, context.cancellation);
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         JsonValue object = JsonValue::NewObject();
@@ -336,10 +344,21 @@ public:
         SetWhenPresent(object, "architectures", values[7]);
         SetWhenPresent(object, "language", values[8]);
         SetWhenPresent(object, "locale", values[9]);
-        AddScreens(object, client, serial);
-        AddBattery(object, client, serial);
-        AddMemory(object, client, serial);
-        AddStorage(object, client, serial);
+        // Optional fields may be unavailable, but a cancelled query is never a complete result.
+        using Query = void (*)(JsonValue&, const HdcClient&, const String&);
+        const Query queries[] = {AddScreens, AddBattery, AddMemory, AddStorage};
+        for (const Query query : queries) {
+            if (context.cancellation && context.cancellation->IsSignaled()) {
+                return ToolResult::Failure("The operation was cancelled.");
+            }
+            query(object, client, serial);
+            if (!client.VerifyTarget(problem)) {
+                return ToolResult::Failure(problem);
+            }
+        }
+        if (context.cancellation && context.cancellation->IsSignaled()) {
+            return ToolResult::Failure("The operation was cancelled.");
+        }
         return ToolResult::SuccessWithData(object);
     }
 };

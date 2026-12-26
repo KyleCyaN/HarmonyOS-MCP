@@ -1,5 +1,6 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { AppStore } from '../model/AppStore';
-import { PRIORITY_NAMES, TaskItem, TaskStatus, priorityColor } from '../model/Models';
+import { TaskItem, TaskStatus, priorityColor } from '../model/Models';
 
 @ComponentV2
 export struct TaskCard {
@@ -19,8 +20,8 @@ export struct TaskCard {
     return this.isDone() ? TextDecorationType.LineThrough : TextDecorationType.None;
   }
 
-  private forwardLabel(): string {
-    return this.task.status === TaskStatus.Todo ? '开始' : '完成';
+  private forwardLabel(): Resource {
+    return this.task.status === TaskStatus.Todo ? $r('app.string.core_start') : $r('app.string.core_complete');
   }
 
   private goBack(): void {
@@ -38,21 +39,23 @@ export struct TaskCard {
   build() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        Text(PRIORITY_NAMES[this.task.priority] + '优先')
+        Text($r('app.string.core_priority_badge', this.store.priorityName(this.task.priority)))
           .fontSize(11)
           .fontColor(priorityColor(this.task.priority))
-          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .padding({ start: LengthMetrics.vp(8), end: LengthMetrics.vp(8),
+            top: LengthMetrics.vp(2), bottom: LengthMetrics.vp(2) })
           .borderRadius(8)
           .border({ width: 1, color: priorityColor(this.task.priority) })
-        Text(this.task.tag)
+        Text(this.store.tagName(this.task.tag))
           .fontSize(11)
           .fontColor($r('app.color.text_secondary'))
-          .padding({ left: 8, right: 8, top: 2, bottom: 2 })
+          .padding({ start: LengthMetrics.vp(8), end: LengthMetrics.vp(8),
+            top: LengthMetrics.vp(2), bottom: LengthMetrics.vp(2) })
           .borderRadius(8)
           .backgroundColor($r('app.color.bg_soft'))
         Blank()
         if (this.task.focusMinutes > 0) {
-          Text(`${this.task.focusMinutes} 分钟`)
+          Text($r('app.string.core_minutes', this.task.focusMinutes))
             .fontSize(11)
             .fontColor($r('app.color.brand'))
         }
@@ -77,11 +80,11 @@ export struct TaskCard {
 
       Row({ space: 8 }) {
         if (this.task.status !== TaskStatus.Todo) {
-          Button('后退')
+          Button($r('app.string.core_back'))
             .id(`back_${this.task.id}`)
             .height(28)
             .fontSize(12)
-            .padding({ left: 12, right: 12 })
+            .padding({ start: LengthMetrics.vp(12), end: LengthMetrics.vp(12) })
             .backgroundColor($r('app.color.bg_soft'))
             .fontColor($r('app.color.text_primary'))
             .onClick(() => this.goBack())
@@ -91,17 +94,17 @@ export struct TaskCard {
             .id(`forward_${this.task.id}`)
             .height(28)
             .fontSize(12)
-            .padding({ left: 12, right: 12 })
+            .padding({ start: LengthMetrics.vp(12), end: LengthMetrics.vp(12) })
             .backgroundColor($r('app.color.brand_soft'))
             .fontColor($r('app.color.brand'))
             .onClick(() => this.goForward())
         }
         Blank()
-        Button('删除')
+        Button($r('app.string.core_delete'))
           .id(`delete_${this.task.id}`)
           .height(28)
           .fontSize(12)
-          .padding({ left: 12, right: 12 })
+          .padding({ start: LengthMetrics.vp(12), end: LengthMetrics.vp(12) })
           .backgroundColor(Color.Transparent)
           .fontColor($r('app.color.danger'))
           .onClick(() => this.deleteSelf())

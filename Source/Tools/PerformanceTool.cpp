@@ -17,6 +17,15 @@ const char* const perfSnapshotSchemaText =
     "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
     "},\"required\":[\"app\"],\"additionalProperties\":false}";
 
+bool HasProcess(const Array<int64_t>& ids, int64_t pid) {
+    for (int64_t id : ids) {
+        if (id == pid) {
+            return true;
+        }
+    }
+    return false;
+}
+
 class PerfSnapshotTool : public Tool {
 public:
     ToolDescription Describe() const override {
@@ -41,10 +50,10 @@ public:
             return ToolResult::Failure(String("The name of the app is not valid: ") + app);
         }
         const int64_t seconds = arguments.GetInteger(String("seconds"), 5);
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         const AppClient apps(client, serial);
@@ -65,10 +74,42 @@ public:
         if (samples.IsEmpty()) {
             return ToolResult::Failure(String("The device could not measure the app: ") + LimitText(outcome.output.Trim(), 500));
         }
+        int64_t sampledPid = -1;
+        bool missingPid = false;
+        for (const PerformanceSample& sample : samples) {
+            if (sample.processId == -1) {
+                missingPid = true;
+                continue;
+            }
+            if (sample.processId <= 0 || !HasProcess(processIds, sample.processId)) {
+                return ToolResult::Failure("A performance sample does not match a running process of the requested app.");
+            }
+            if (sampledPid > 0 && sampledPid != sample.processId) {
+                return ToolResult::Failure("The sampled process changed during measurement. Retry with a stable app process.");
+            }
+            sampledPid = sample.processId;
+        }
+        Array<int64_t> after;
+        if (!apps.FindProcesses(app, after, problem)) {
+            return ToolResult::Failure(problem);
+        }
+        if (missingPid) {
+            if (processIds.Count() != 1 || processIds[0] <= 0 || after.Count() != 1 || after[0] != processIds[0]) {
+                return ToolResult::Failure("The device omitted sample process IDs and the app has no single stable process.");
+            }
+            sampledPid = processIds[0];
+        } else if (!HasProcess(after, sampledPid)) {
+            return ToolResult::Failure("The sampled process stopped or changed during measurement.");
+        }
         const JsonValue report = PerformanceToJson(samples);
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
         data.SetText(String("app"), app);
+        data.SetInteger("processId", sampledPid);
+        data.SetBoolean("sampleProcessVerified", !missingPid);
+        if (missingPid) {
+            data.SetText("processWarning", "Some samples lack process IDs. Only the same single app process was observed before and after sampling.");
+        }
         data.SetInteger(String("seconds"), seconds);
         for (size_t i = 0; i < report.Count(); ++i) {
             const JsonMember& member = report.MemberAt(i);
@@ -78,14 +119,8 @@ public:
                 data.Set(member.name, member.value);
             }
         }
-        bool hasFrames = false;
-        for (size_t i = 0; i < samples.Count(); ++i) {
-            if (samples[i].framesPerSecond > 0) {
-                hasFrames = true;
-                break;
-            }
-        }
-        if (!hasFrames) {
+        const JsonValue* frames = report.Find("framesPerSecond");
+        if (frames == nullptr || frames->GetInteger("maximum", 0) <= 0) {
             data.SetText(String("hint"), String("No frame was reported. Scroll or animate during the measurement. The computer emulator never reports frames, so measure them on a real device."));
         }
         return ToolResult::SuccessWithData(data);

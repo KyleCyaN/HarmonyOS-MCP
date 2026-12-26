@@ -31,6 +31,7 @@ struct ProcessResult {
     String errorOutput;
     bool outputTruncated = false;
     uint64_t elapsedMilliseconds = 0;
+    bool started = false; // True only after the child's initial thread was resumed.
 };
 
 ProcessResult RunProcess(const ProcessRequest& request);

@@ -36,7 +36,13 @@ void ApplyMember(const String& name, const String& valueText, PerformanceSample&
         return;
     }
     if (name == String("ProcId")) {
-        AssignIntegerValue(valueText, sample.processId);
+        // Reserve -1 for a missing PID. A present but invalid or conflicting PID is not trustworthy.
+        int64_t pid = 0;
+        if (!valueText.ParseInteger(pid) || pid <= 0 || (sample.processId != -1 && sample.processId != pid)) {
+            sample.processId = 0;
+        } else {
+            sample.processId = pid;
+        }
         return;
     }
     if (name == String("pss")) {
@@ -173,6 +179,7 @@ JsonValue PerformanceToJson(const Array<PerformanceSample>& samples) {
     int64_t lastMemory = -1;
     size_t lastMemoryIndex = 0;
     int64_t lastRefreshRate = -1;
+    bool singleProcess = sampleCount > 0 && samples[0].processId > 0;
     for (size_t i = firstIndex; i < sampleCount; ++i) {
         const PerformanceSample& sample = samples[i];
         if (sample.cpuPercent >= 0.0) {
@@ -195,6 +202,7 @@ JsonValue PerformanceToJson(const Array<PerformanceSample>& samples) {
     }
     for (size_t i = 0; i < sampleCount; ++i) {
         const PerformanceSample& sample = samples[i];
+        singleProcess = singleProcess && sample.processId == samples[0].processId;
         if (sample.memoryKilobytes >= 0) {
             if (knownTotalCount == 0) {
                 firstKnownTotal = sample.memoryKilobytes;
@@ -242,7 +250,7 @@ JsonValue PerformanceToJson(const Array<PerformanceSample>& samples) {
         if (lastKnown.codeKilobytes >= 0) {
             memory.SetInteger(String("codeKilobytes"), lastKnown.codeKilobytes);
         }
-        if (knownTotalCount >= 2) {
+        if (knownTotalCount >= 2 && singleProcess) {
             memory.SetInteger(String("growthKilobytes"), lastMemory - firstKnownTotal);
         }
         report.Set(String("memory"), Move(memory));

@@ -123,6 +123,30 @@ TEST_CASE(ProjectLoad) {
     CHECK(entry->hasNativeCode);
 }
 
+TEST_CASE(ProjectReadsAppSigningNamesWithoutMaterial) {
+    const String directory = ProjectScratch("Signing");
+    const char* profile = R"json({
+        "app": {
+            "signingConfigs": [{"name":"local","material":{"keyAlias":"private-alias"}}],
+            "products": [{"name":"default","signingConfig":"local"}]
+        },
+        "modules":[]
+    })json";
+    REQUIRE(WriteProjectFile(directory, "build-profile.json5", profile));
+    ProjectModel project;
+    String problem;
+    REQUIRE(LoadProject(directory, project, problem));
+    REQUIRE(project.signingConfigs.Count() == 1);
+    REQUIRE(project.products.Count() == 1);
+    CHECK_TEXT(project.signingConfigs[0].Data(), "local");
+    CHECK(project.signingConfigs[0] == project.products[0].signingConfig);
+    const JsonValue json = ProjectToJson(project);
+    const JsonValue* names = json.Find("signingConfigs");
+    REQUIRE(names != nullptr);
+    CHECK_TEXT(names->ItemAt(0).AsText().Data(), "local");
+    CHECK(!json.Serialize().Contains("private-alias"));
+}
+
 TEST_CASE(ProjectMissing) {
     const String empty = ProjectScratch("Missing");
     uint32_t systemError = 0;
@@ -136,6 +160,78 @@ TEST_CASE(ProjectMissing) {
     REQUIRE(WriteProjectFile(wrongDirectory, "build-profile.json5", R"json({"apiType":"stageMode"})json"));
     CHECK(!LoadProject(wrongDirectory, project, problem));
     CHECK(problem.Contains(String("has no list of modules")));
+}
+
+TEST_CASE(ProjectProductBundleOverridesIncludeDefault) {
+    const String directory = ProjectScratch("ProductBundles");
+    REQUIRE(WriteSampleProject(directory));
+    REQUIRE(WriteProjectFile(directory, "build-profile.json5", R"({
+        "app":{"products":[{"name":"default","bundleName":"com.example.beta"},
+                           {"name":"qa","bundleName":"com.example.qa"},{"name":"production"}]},
+        "modules":[]
+    })"));
+    ProjectModel project;
+    String problem;
+    REQUIRE(LoadProject(directory, project, problem));
+    CHECK_TEXT(ProductBundleName(project, "").Data(), "com.example.beta");
+    CHECK_TEXT(ProductBundleName(project, "default").Data(), "com.example.beta");
+    CHECK_TEXT(ProductBundleName(project, "qa").Data(), "com.example.qa");
+    CHECK_TEXT(ProductBundleName(project, "production").Data(), "com.example.sample");
+    CHECK(ProductBundleName(project, "missing").IsEmpty());
+    const JsonValue info = ProjectToJson(project);
+    REQUIRE(info.Find("products") != nullptr);
+    CHECK_TEXT(info.Find("products")->ItemAt(1).GetText("bundleName").Data(), "com.example.qa");
+    REQUIRE(WriteProjectFile(directory, "build-profile.json5",
+        R"({"app":{"products":[{"name":"default","bundleName":null}]},"modules":[]})"));
+    CHECK(!LoadProject(directory, project, problem));
+}
+
+TEST_CASE(ProjectRejectsExistingDescriptorWithoutValidModuleType) {
+    const String directory = ProjectScratch("InvalidModuleType");
+    REQUIRE(WriteSampleProject(directory));
+    const char* const invalid[] = {
+        "{}", R"({"module":{}})", R"({"module":{"type":"unknown"}})", R"({"module":{"type":12}})",
+        R"({"module":{"type":"feature","deliveryWithInstall":"true"}})"
+    };
+    for (const char* descriptor : invalid) {
+        REQUIRE(WriteProjectFile(directory, "entry/src/main/module.json5", descriptor));
+        ProjectModel project;
+        String problem;
+        CHECK(!LoadProject(directory, project, problem));
+        CHECK(problem.Contains("module."));
+    }
+    ProjectModel project;
+    String problem;
+    REQUIRE(WriteSampleProject(directory));
+    REQUIRE(LoadProject(directory, project, problem));
+    REQUIRE(project.modules.Count() == 2);
+    CHECK(project.modules[1].type.IsEmpty());
+}
+
+TEST_CASE(ProjectDefaultMappingsAndHarProducts) {
+    const String directory = ProjectScratch("DefaultAndHarMappings");
+    REQUIRE(WriteProjectFile(directory, "build-profile.json5", R"({
+        "modules":[
+            {"name":"feature","srcPath":"feature","targets":[{"name":"default"}]},
+            {"name":"library","srcPath":"library","targets":[{"name":"default","applyToProducts":["default"]}]}
+        ]
+    })"));
+    REQUIRE(WriteProjectFile(directory, "feature/src/main/module.json5", R"({"module":{"type":"feature","deliveryWithInstall":true}})"));
+    REQUIRE(WriteProjectFile(directory, "library/src/main/module.json5", R"({"module":{"type":"har"}})"));
+    REQUIRE(WriteProjectFile(directory, "feature/build/qa/outputs/default/feature.hap", "old"));
+    REQUIRE(WriteProjectFile(directory, "library/build/qa/outputs/default/library.har", "qa"));
+    ProjectModel project;
+    String problem;
+    REQUIRE(LoadProject(directory, project, problem));
+    REQUIRE(project.modules.Count() == 2);
+    CHECK(TargetsProduct(project.modules[0], "default", "default"));
+    CHECK(!TargetsProduct(project.modules[0], "default", "qa"));
+    CHECK(TargetsProduct(project.modules[0], "ohosTest", "qa"));
+    CHECK(TargetsProduct(project.modules[1], "default", "qa"));
+    Array<BuildArtifact> files;
+    REQUIRE(FindBuildArtifacts(project, "qa", files, problem));
+    REQUIRE(files.Count() == 1);
+    CHECK_TEXT(files[0].kind.Data(), "har");
 }
 
 TEST_CASE(ProjectInvalidFile) {
@@ -167,6 +263,65 @@ TEST_CASE(ProjectModuleOutside) {
     String problem;
     CHECK(!LoadProject(directory, project, problem));
     CHECK_TEXT(problem.Data(), "The module entry is outside of the project directory.");
+}
+
+TEST_CASE(ProjectRejectsMalformedModuleDeclarations) {
+    const String directory = ProjectScratch("Malformed");
+    const char* const profiles[] = {
+        R"({"modules":[null]})",
+        R"({"modules":[{"name":"entry"}]})",
+        R"({"modules":[{"name":" ","srcPath":"entry"}]})",
+        R"({"modules":[{"name":"entry","srcPath":42}]})",
+        R"({"modules":[{"name":"entry","srcPath":"entry"},{"name":"entry","srcPath":"other"}]})",
+        R"({"modules":[{"name":"entry","srcPath":"entry","targets":[{}]}]})"
+    };
+    for (const char* profile : profiles) {
+        REQUIRE(WriteProjectFile(directory, "build-profile.json5", profile));
+        ProjectModel project;
+        String problem;
+        CHECK(!LoadProject(directory, project, problem));
+        CHECK(problem.Contains("module"));
+    }
+}
+
+TEST_CASE(ProjectArtifactsRejectIncompleteScan) {
+    const String directory = ProjectScratch("Incomplete");
+    REQUIRE(WriteSampleProject(directory));
+    REQUIRE(WriteProjectFile(directory, "entry/build/default/outputs/default/entry.hap", "hap"));
+    REQUIRE(WriteProjectFile(directory, "library/build/default/outputs/default", "not a directory"));
+    ProjectModel project;
+    String problem;
+    REQUIRE(LoadProject(directory, project, problem));
+    Array<BuildArtifact> files;
+    CHECK(!FindBuildArtifacts(project, "default", files, problem));
+    CHECK(!problem.IsEmpty());
+    CHECK(files.IsEmpty());
+    CHECK(FindBuildArtifacts(project, "another", files, problem));
+    CHECK(problem.IsEmpty());
+    CHECK(files.IsEmpty());
+}
+
+TEST_CASE(ProjectArtifactsRespectTargetProducts) {
+    const String directory = ProjectScratch("MappedTargets");
+    REQUIRE(WriteProjectFile(directory, "build-profile.json5", R"({
+        "modules":[{"name":"entry","srcPath":"entry","targets":[
+            {"name":"phone","applyToProducts":["default"]},{"name":"pc","applyToProducts":["desktop"]}
+        ]}]
+    })"));
+    REQUIRE(WriteProjectFile(directory, "entry/src/main/module.json5", R"({"module":{"type":"entry","deliveryWithInstall":true}})"));
+    REQUIRE(WriteProjectFile(directory, "entry/build/default/outputs/phone/phone.hap", "phone"));
+    REQUIRE(WriteProjectFile(directory, "entry/build/default/outputs/pc/pc.hap", "pc"));
+    ProjectModel project;
+    String problem;
+    REQUIRE(LoadProject(directory, project, problem));
+    REQUIRE(project.modules.Count() == 1);
+    CHECK(project.modules[0].deliveryWithInstall);
+    CHECK(TargetsProduct(project.modules[0], "pc", "desktop"));
+    CHECK(!TargetsProduct(project.modules[0], "pc", "default"));
+    Array<BuildArtifact> files;
+    REQUIRE(FindBuildArtifacts(project, "", files, problem));
+    REQUIRE(files.Count() == 1);
+    CHECK_TEXT(files[0].target.Data(), "phone");
 }
 
 TEST_CASE(ProjectArtifacts) {

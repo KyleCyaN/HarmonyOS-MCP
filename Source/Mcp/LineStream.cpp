@@ -18,7 +18,10 @@ LineReader::LineReader(void* inputHandle, size_t maximumLineLength)
 
 bool LineReader::FillBuffer() {
     DWORD received = 0;
-    if (!ReadFile(static_cast<HANDLE>(handle), buffer.Data(), static_cast<DWORD>(bufferSize), &received, nullptr) || received == 0) {
+    const BOOL read = ReadFile(static_cast<HANDLE>(handle), buffer.Data(), static_cast<DWORD>(bufferSize), &received, nullptr);
+    if (!read || received == 0) {
+        const DWORD error = read ? ERROR_SUCCESS : GetLastError();
+        failed = !read && error != ERROR_BROKEN_PIPE && error != ERROR_HANDLE_EOF;
         ended = true;
         return false;
     }
@@ -35,6 +38,10 @@ LineStatus LineReader::ReadLine(String& line) {
     for (;;) {
         if (bufferPosition == bufferLength) {
             if (ended || !FillBuffer()) {
+                if (failed) {
+                    line.Clear();
+                    return LineStatus::Failed;
+                }
                 if (!hasBytes) {
                     return LineStatus::End;
                 }
@@ -53,7 +60,7 @@ LineStatus LineReader::ReadLine(String& line) {
             count = static_cast<size_t>(newline - start);
         }
 
-        if (!tooLong && line.Length() + count > maximumLength) {
+        if (!tooLong && line.Length() + count > maximumLength && line.Length() + count - 1 > maximumLength) {
             tooLong = true;
             line.Clear();
         }
@@ -76,35 +83,44 @@ LineStatus LineReader::ReadLine(String& line) {
     if (foundEnd && line.Length() > 0 && line[line.Length() - 1] == '\r') {
         line = line.Substring(0, line.Length() - 1);
     }
+    if (line.Length() > maximumLength) {
+        line.Clear();
+        return LineStatus::TooLong;
+    }
     return LineStatus::Line;
 }
 
-LineWriter::LineWriter(void* outputHandle) : handle(outputHandle), failed(false) {
+LineWriter::LineWriter(void* outputHandle) : handle(outputHandle) {
 }
 
 void LineWriter::WriteLine(const String& line) {
-    MutexLock lock(mutex);
-    if (failed) {
+    if (failed.IsSignaled()) {
         return;
     }
-    String output = line + String("\n");
-    const char* data = output.Data();
-    size_t total = output.Length();
+    const char* data = line.Data();
+    const size_t total = line.Length();
     size_t writtenTotal = 0;
-    while (writtenTotal < total) {
+    while (writtenTotal <= total) {
         DWORD written = 0;
         const size_t remaining = total - writtenTotal;
-        if (!WriteFile(static_cast<HANDLE>(handle), data + writtenTotal, static_cast<DWORD>(remaining), &written, nullptr) || written == 0) {
-            failed = true;
+        // A synchronous pipe reports progress only after a whole write. Keep
+        // the unit small so a slow reader can advance the shutdown watchdog.
+        const DWORD chunk = remaining > 1024 ? 1024 : static_cast<DWORD>(remaining ? remaining : 1);
+        if (!WriteFile(static_cast<HANDLE>(handle), remaining ? data + writtenTotal : "\n", chunk, &written, nullptr) || written == 0) {
+            failed.Signal();
             return;
         }
         writtenTotal += static_cast<size_t>(written);
+        InterlockedExchange64(&lastProgress, static_cast<int64_t>(GetTickCount64()));
     }
 }
 
 bool LineWriter::HasFailed() const noexcept {
-    MutexLock lock(mutex);
-    return failed;
+    return failed.IsSignaled();
+}
+
+uint64_t LineWriter::LastProgress() const noexcept {
+    return static_cast<uint64_t>(InterlockedCompareExchange64(&lastProgress, 0, 0));
 }
 
 }  // namespace HarmonyMcp

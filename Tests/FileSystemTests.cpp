@@ -59,6 +59,23 @@ TEST_CASE(FileWriteReadReplace) {
     RemoveScratchDirectory(ScratchPath(""));
 }
 
+TEST_CASE(FileNoReplaceAtCommit) {
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(ScratchPath(""), error));
+    const String target = ScratchPath("Original.txt");
+    const String staged = ScratchPath("Pending.txt");
+    REQUIRE(WriteWholeFile(target, "original", error));
+    CHECK(!WriteWholeFile(target, "overwritten", error, false));
+    REQUIRE(WriteWholeFile(staged, "second", error));
+    CHECK(!MovePath(staged, target, error, false));
+    CHECK(FileExists(staged));
+    String content;
+    REQUIRE(ReadWholeFile(target, 64, content, error));
+    CHECK_TEXT(content.Data(), "original");
+    RemoveScratchFile(staged);
+    RemoveScratchFile(target);
+}
+
 TEST_CASE(FileReadLimit) {
     uint32_t systemError = 0;
     REQUIRE(CreateDirectories(ScratchPath(""), systemError));

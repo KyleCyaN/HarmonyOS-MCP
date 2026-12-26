@@ -148,18 +148,108 @@ TEST_CASE(DocsSearchTextAnswer) {
     CHECK_INTEGER(data.GetInteger(String("count"), -1), 1);
 }
 
+TEST_CASE(DocsSseCollectsMatchingMultilineResponse) {
+    FakeTransport fake;
+    const String reply = WrapText(MakeSearchData("matching", "part"));
+    const String other = WrapStructured(MakeSearchData("other", "unrelated")).Replace("\"id\":1", "\"id\":2");
+    fake.answer = String("\xEF\xBB\xBF: keepalive\r\n\r\nevent: message\r\ndata: ") +
+        reply.Replace(",\"result\":", ",\r\ndata:\"result\":") +
+        "\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n"
+        "data: " + other + "\r\rdata: [DONE]\r\r";
+    const ToolResult result = CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr);
+    REQUIRE(!result.IsError());
+    const JsonValue data = DataOf(result);
+    REQUIRE(data.Find("results") && data.Find("results")->Count() == 1);
+    CHECK_TEXT(data.Find("results")->ItemAt(0).GetText("name").Data(), "matching");
+    fake.answer = String("data: ") + other + "\n\ndata: " + reply;
+    CHECK(!CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr).IsError());
+    fake.answer = String("data: ") + reply + "\n\ndata: " + reply + "\n\n";
+    CHECK(CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr).IsError());
+}
+
+TEST_CASE(DocsRejectsWrongIdAndMalformedSearchResults) {
+    FakeTransport fake;
+    const String good = WrapStructured(MakeSearchData("x/y", "part"));
+    const String invalid[] = {
+        good.Replace("\"id\":1", "\"id\":2"), good.Replace("\"id\":1", "\"id\":\"1\""),
+        good.Replace("\"jsonrpc\":\"2.0\"", "\"jsonrpc\":\"1.0\""),
+        good.Replace("\"id\":1", "\"id\":1,\"error\":null"),
+        good.Replace("\"isError\":false", "\"isError\":\"false\""),
+        good.Replace("\"structuredContent\":", "\"structuredContent\":null,\"unused\":"),
+        R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0}}})",
+        R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":"failure","resultList":[]}}})",
+        R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0,"resultList":{}}}})",
+        R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0,"resultList":[{}]}}})",
+        R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0,"resultList":[{"parent":"x","content":3}]}}})",
+        R"({"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"[]"}]}})"
+    };
+    for (const auto& answer : invalid) {
+        fake.answer = answer;
+        CHECK(CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr).IsError());
+    }
+    fake.answer = R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0,"resultList":[]}}})";
+    const ToolResult empty = CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr);
+    REQUIRE(!empty.IsError());
+    CHECK_INTEGER(DataOf(empty).GetInteger("count", -1), 0);
+    fake.answer = R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0,"resultList":[{"parent":"one","content":"a"},{"parent":"two","content":"b"}]}}})";
+    const ToolResult limited = CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button","count":1})", nullptr, nullptr);
+    REQUIRE(!limited.IsError());
+    CHECK_INTEGER(DataOf(limited).GetInteger("count", -1), 1);
+    CHECK(!TextOf(limited).Contains("two"));
+}
+
+TEST_CASE(DocsReadVerifiesReturnedDocumentIdentity) {
+    FakeTransport fake;
+    fake.answer = WrapStructured(MakeDocumentData("markdown"));
+    const ToolResult wrong = CallTool(CreateDocsReadTool(&fake), R"({"name":"alliance/document/cn/x/z"})", nullptr, nullptr);
+    CHECK(wrong.IsError());
+    CHECK(!TextOf(wrong).Contains("markdown"));
+    fake.answer = R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":0,"resultList":[{"name":"x/y","content":false}]}}})";
+    CHECK(CallTool(CreateDocsReadTool(&fake), R"({"name":"x/y"})", nullptr, nullptr).IsError());
+    fake.answer = String("event: message\ndata: ") + WrapStructured(MakeDocumentData("markdown")) + "\n\n";
+    CHECK(!CallTool(CreateDocsReadTool(&fake),
+        R"({"name":"https://developer.huawei.com/consumer/cn/doc/x/y"})", nullptr, nullptr).IsError());
+}
+
 TEST_CASE(DocsServerProblem) {
     FakeTransport fake;
     fake.answer = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"bad\"}],\"isError\":true}}";
     const ToolResult result = CallTool(CreateDocsSearchTool(&fake), "{\"query\":\"TextInput\"}", nullptr, nullptr);
     CHECK(result.IsError());
     CHECK_TEXT(TextOf(result).Data(), "The document server reported: bad");
+    fake.answer = R"({"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"unavailable"}})";
+    const ToolResult rpc = CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr);
+    CHECK(rpc.IsError());
+    CHECK_TEXT(TextOf(rpc).Data(), "The document server reported: unavailable");
+    fake.answer = R"({"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"code":403,"message":"denied"}}})";
+    const ToolResult service = CallTool(CreateDocsSearchTool(&fake), R"({"query":"Button"})", nullptr, nullptr);
+    CHECK(service.IsError());
+    CHECK_TEXT(TextOf(service).Data(), "The document server reported: denied");
 
     FakeTransport broken;
     broken.succeeds = false;
     const ToolResult brokenResult = CallTool(CreateDocsSearchTool(&broken), "{\"query\":\"TextInput\"}", nullptr, nullptr);
     CHECK(brokenResult.IsError());
     CHECK_TEXT(TextOf(brokenResult).Data(), "The server could not be reached: no connection");
+}
+
+TEST_CASE(DocsStreamKeepsBufferedConflictingReplies) {
+    const String first = "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n";
+    const String complete = first + "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{}}\r\n\r\n";
+    size_t scanned = 0;
+    size_t start = 0;
+    CHECK_INTEGER(DocsReplyEnd(complete + "data: partial", scanned, start), complete.Length());
+}
+
+TEST_CASE(DocsStreamStopsAtCompleteMatchingEvent) {
+    size_t scanned = 0;
+    size_t start = 0;
+    String stream(": heartbeat\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}\r\n\r\n");
+    CHECK_INTEGER(DocsReplyEnd(stream, scanned, start), 0);
+    stream.Append("data: {\"jsonrpc\":\"2.0\",\r\ndata: \"id\":1,\"result\":{}}\r\n");
+    CHECK_INTEGER(DocsReplyEnd(stream, scanned, start), 0);
+    stream.Append("\r\n: next heartbeat");
+    CHECK_INTEGER(DocsReplyEnd(stream, scanned, start), stream.IndexOf(": next heartbeat"));
 }
 
 TEST_CASE(DocsRead) {
@@ -187,7 +277,13 @@ TEST_CASE(DocsRead) {
         CreateDocsReadTool(&fake),
         "{\"name\":\"alliance/document/cn/x/y\",\"heading\":\"First part\",\"offset\":0}", nullptr, nullptr);
     CHECK(bothResult.IsError());
-    CHECK_TEXT(TextOf(bothResult).Data(), "Use either heading or offset.");
+    CHECK_TEXT(TextOf(bothResult).Data(), "The offset is outside the selected section.");
+    const ToolResult inside = CallTool(CreateDocsReadTool(&fake),
+        R"({"name":"alliance/document/cn/x/y","heading":"First part","offset":27})", nullptr, nullptr);
+    REQUIRE(!inside.IsError());
+    const String part = DataOf(inside).GetText("text");
+    CHECK(part.Contains("Deep"));
+    CHECK(!part.Contains("Second"));
 }
 
 TEST_CASE(DocsReadParts) {

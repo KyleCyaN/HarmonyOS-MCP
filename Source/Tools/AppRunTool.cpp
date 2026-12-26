@@ -33,7 +33,10 @@ const char* const inputSchemaText =
 struct RunSettings {
     BuildSettings build;
     bool skipBuild = false;
+    bool screenshot = true;
     String serial;
+    LocalDeviceIdentity identity;
+    ProjectModel project;
     String abilityName;
     String bundleName;
 };
@@ -44,19 +47,6 @@ bool FailStep(JsonValue& result, const char* step, const String& problem) {
     return false;
 }
 
-// One file per kind and module: a signed file replaces an unsigned one.
-void AddPackage(Array<BuildArtifact>& chosen, const BuildArtifact& artifact) {
-    for (size_t i = 0; i < chosen.Count(); ++i) {
-        if (chosen[i].kind != artifact.kind || chosen[i].module != artifact.module) {
-            continue;
-        }
-        if (!chosen[i].isSigned && artifact.isSigned) {
-            chosen[i] = artifact;
-        }
-        return;
-    }
-    chosen.Push(artifact);
-}
 
 bool HasCrashFile(const Array<CrashEntry>& crashes, const String& fileName) {
     for (size_t i = 0; i < crashes.Count(); ++i) {
@@ -67,10 +57,14 @@ bool HasCrashFile(const Array<CrashEntry>& crashes, const String& fileName) {
     return false;
 }
 
-bool FindNewCrash(const DeviceLog& log, const String& bundleName, const Array<CrashEntry>& oldCrashes, CrashEntry& found) {
+bool FindNewCrash(const DeviceLog& log, const String& bundleName, const Array<CrashEntry>& oldCrashes,
+                  CrashEntry& found, JsonValue& result) {
     Array<CrashEntry> crashes;
-    String ignoredProblem;
-    (void)log.ListCrashes(bundleName, crashes, ignoredProblem);
+    String problem;
+    if (!log.ListCrashes(bundleName, crashes, problem)) {
+        result.SetText("crashCheckProblem", problem);
+        return false;
+    }
     for (size_t i = 0; i < crashes.Count(); ++i) {
         if (!HasCrashFile(oldCrashes, crashes[i].fileName)) {
             found = crashes[i];
@@ -105,9 +99,11 @@ public:
         result.SetText(String("app"), runSettings.bundleName);
         result.SetText(String("device"), runSettings.serial);
 
+        Array<BuildArtifact> packages;
+        String problem;
         if (!runSettings.skipBuild) {
             JsonValue buildResult;
-            const bool built = RunBuild(configuration, runSettings.build, cancellation, progress, buildResult);
+            const bool built = RunBuild(configuration, runSettings.build, cancellation, progress, buildResult, &packages);
             if (!built) {
                 result.SetText(String("step"), String("build"));
                 result.Set("build", Move(buildResult));
@@ -121,47 +117,60 @@ public:
             summary.SetInteger(String("warningCount"), buildResult.GetInteger(String("warningCount")));
             result.Set(String("build"), Move(summary));
         }
-
         ProjectModel project;
-        String problem;
-        (void)LoadProject(runSettings.build.projectDirectory, project, problem);
-        const Array<BuildArtifact> found = FindBuildArtifacts(project, runSettings.build.productName);
-        Array<BuildArtifact> packages;
-        bool hasHap = false;
-        for (size_t i = 0; i < found.Count(); ++i) {
-            const BuildArtifact& artifact = found[i];
-            if (artifact.kind != String("hap") && artifact.kind != String("hsp")) {
-                continue;
-            }
-            if (FileNameOf(ParentOf(artifact.path)) == String("ohosTest")) {
-                continue;
-            }
-            if (artifact.kind == String("hap")) {
-                hasHap = true;
-            }
-            AddPackage(packages, artifact);
+        if (!ReloadProject(configuration, runSettings.build.projectDirectory, true, project, problem)) {
+            return FailStep(result, "install", problem);
         }
-        if (!hasHap) {
-            return FailStep(result, "install", String("No HAP file was found. Build the project first."));
+        if (!SameBuildScope(runSettings.project, project, runSettings.build.productName)) {
+            return FailStep(result, "install", "The project modules or product bundle name changed before installation.");
+        }
+        if (runSettings.skipBuild) {
+            Array<BuildArtifact> found;
+            if (!FindBuildArtifacts(project, runSettings.build.productName, found, problem)) {
+                return FailStep(result, "install", problem);
+            }
+            Array<BuildArtifact> existing;
+            for (const auto& file : found) {
+                if (file.target != "ohosTest") {
+                    existing.Push(file);
+                }
+            }
+            if (!SelectPackages(existing, packages, problem) ||
+                !CheckRequiredPackages(project, runSettings.build.productName, packages, problem)) {
+                return FailStep(result, "install", problem);
+            }
         }
         Array<String> paths;
-        for (size_t i = 0; i < packages.Count(); ++i) {
-            paths.Push(packages[i].path);
+        if (!CheckInstallPackages(configuration, runSettings.build.projectDirectory, packages, paths, problem)) {
+            return FailStep(result, "install", problem);
         }
 
         if (cancellation.IsSignaled()) {
             return FailStep(result, "install", String("The operation was cancelled."));
         }
 
-        const HdcClient client(configuration, &cancellation);
-        const AppClient apps(client, runSettings.serial);
+        const HdcClient client(configuration, &cancellation, &runSettings.identity);
+        const AppClient apps(client, runSettings.serial, &runSettings.identity);
         const DeviceLog log(client, runSettings.serial);
 
         progress.Report(String("Installing"));
+        if (!runSettings.identity.Verify(problem)) {
+            return FailStep(result, "install", problem);
+        }
         String ignoredProblem;
         (void)apps.Stop(runSettings.bundleName, ignoredProblem);
-        if (!apps.Install(paths, problem)) {
-            return FailStep(result, "install", problem);
+        {
+            if (!ReloadProject(configuration, runSettings.build.projectDirectory, true, project, problem)) {
+                return FailStep(result, "install", problem);
+            }
+            if (!SameBuildScope(runSettings.project, project, runSettings.build.productName)) {
+                return FailStep(result, "install", "The project changed while stopping the previous app.");
+            }
+            InstallSnapshot snapshot;
+            if (!snapshot.Prepare(configuration, runSettings.build.projectDirectory, packages, problem) ||
+                !apps.Install(snapshot.Paths(), problem) || !runSettings.identity.Verify(problem)) {
+                return FailStep(result, "install", problem);
+            }
         }
         result.Set(String("packages"), TextArrayToJson(paths));
         if (cancellation.IsSignaled()) {
@@ -169,7 +178,12 @@ public:
         }
 
         Array<CrashEntry> oldCrashes;
-        (void)log.ListCrashes(runSettings.bundleName, oldCrashes, ignoredProblem);
+        String baselineProblem;
+        const bool haveCrashBaseline = log.ListCrashes(runSettings.bundleName, oldCrashes, baselineProblem);
+        if (!haveCrashBaseline) {
+            // Previously existing reports could otherwise be attributed to this launch.
+            result.SetText("crashCheckProblem", baselineProblem);
+        }
 
         progress.Report(String("Starting"));
         LaunchRequest request;
@@ -194,7 +208,7 @@ public:
         }
 
         CrashEntry newCrash;
-        bool hasNewCrash = FindNewCrash(log, runSettings.bundleName, oldCrashes, newCrash);
+        bool hasNewCrash = haveCrashBaseline && FindNewCrash(log, runSettings.bundleName, oldCrashes, newCrash, result);
         bool running = !processIds.IsEmpty();
         if (!hasNewCrash && !running) {
             // The process may still come up; look once more.
@@ -202,7 +216,7 @@ public:
             if (!apps.FindProcesses(runSettings.bundleName, processIds, problem)) {
                 return FailStep(result, "check", problem);
             }
-            hasNewCrash = FindNewCrash(log, runSettings.bundleName, oldCrashes, newCrash);
+            hasNewCrash = haveCrashBaseline && FindNewCrash(log, runSettings.bundleName, oldCrashes, newCrash, result);
             running = !processIds.IsEmpty();
         }
 
@@ -240,7 +254,31 @@ public:
         if (log.Read(query, answer, problem) && !answer.lines.IsEmpty()) {
             result.Set(String("errorLines"), TextArrayToJson(answer.lines));
         }
-        return true;
+        if (runSettings.screenshot && !cancellation.IsSignaled()) {
+            if (!runSettings.identity.Verify(problem)) {
+                return FailStep(result, "check", problem);
+            }
+            progress.Report("Capturing the first screen");
+            CaptureChoice choice;
+            choice.bundleName = runSettings.bundleName;
+            choice.image.longestSide = 1200;
+            choice.image.quality = 85;
+            ImageResult image;
+            if (UiInspector(client, runSettings.serial).Capture(choice, image, problem)) {
+                if (!runSettings.identity.Verify(problem)) {
+                    return FailStep(result, "check", problem);
+                }
+                progress.SetJpeg(EncodeBase64(image.bytes));
+                result.SetBoolean("screenshotCaptured", true);
+            } else {
+                result.SetBoolean("screenshotCaptured", false);
+                result.SetText("screenshotProblem", problem);
+            }
+        }
+        if (!runSettings.identity.Verify(problem)) {
+            return FailStep(result, "check", problem);
+        }
+        return !cancellation.IsSignaled();
     }
 
 private:
@@ -250,6 +288,7 @@ private:
 
 class AppRunTool : public Tool {
 public:
+    explicit AppRunTool(PortOwnerFunction lookup) : findOwner(lookup) {}
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "app_run",
@@ -259,7 +298,7 @@ public:
             inputSchemaText);
         description.readOnly = false;
         description.destructive = true;
-        description.idempotent = true;
+        description.idempotent = false;
         description.openWorld = true;
         return description;
     }
@@ -272,9 +311,6 @@ public:
         String problem;
         if (!OpenProject(arguments, *context.configuration, true, project, problem)) {
             return ToolResult::Failure(problem);
-        }
-        if (project.bundleName.IsEmpty()) {
-            return ToolResult::Failure(String("The project has no bundle name in AppScope/app.json5."));
         }
         const String ability = arguments.GetText(String("ability"));
         if (!ability.IsEmpty() && !IsValidComponentName(ability)) {
@@ -293,6 +329,10 @@ public:
                 return ToolResult::Failure(String("The project has no product named ") + product + String("."));
             }
         }
+        const String bundle = ProductBundleName(project, product);
+        if (!IsValidBundleName(bundle)) {
+            return ToolResult::Failure("The selected product has no valid bundle name.");
+        }
         const bool skipBuild = arguments.GetBoolean(String("skipBuild"), false);
         if (!skipBuild && !PrepareBuildEnvironment(*context.configuration, problem)) {
             return ToolResult::Failure(problem);
@@ -305,10 +345,14 @@ public:
         }
 
         RunSettings settings;
+        if (!settings.identity.Capture(serial, problem, findOwner)) {
+            return ToolResult::Failure(problem);
+        }
         settings.skipBuild = skipBuild;
+        settings.screenshot = arguments.GetBoolean("screenshot", true);
         settings.serial = serial;
         settings.abilityName = ability;
-        settings.bundleName = project.bundleName;
+        settings.bundleName = bundle;
         settings.build.projectDirectory = project.directory;
         settings.build.kind = String("hap");
         const String mode = arguments.GetText(String("mode"));
@@ -321,37 +365,19 @@ public:
         settings.build.installDependencies = !DirectoryExists(JoinPath(project.directory, String("oh_modules")));
 
         const int64_t waitSeconds = arguments.GetInteger(String("waitSeconds"), 50);
-        ToolResult answer = StartJob(
-            context,
-            String("Run ") + project.bundleName,
-            OwnedPointer<JobTask>(new RunTask(*context.configuration, settings)),
-            waitSeconds);
-
-        if (arguments.GetBoolean(String("screenshot"), true)) {
-            const JsonValue json = answer.ToJson();
-            const JsonValue* data = json.Find(String("structuredContent"));
-            if (data != nullptr && data->GetText(String("state")) == String("succeeded")) {
-                CaptureChoice choice;
-                choice.bundleName = settings.bundleName;
-                choice.image.longestSide = 1200;
-                choice.image.quality = 85;
-                ImageResult image;
-                String captureProblem;
-                if (UiInspector(client, serial).Capture(choice, image, captureProblem)) {
-                    answer.AddImage(EncodeBase64(image.bytes), String(ImageMimeType(ImageFormat::Jpeg)));
-                } else {
-                    answer.AddText(String("No picture: ") + captureProblem);
-                }
-            }
-        }
-        return answer;
+        settings.project = project;
+        return StartJob(context, String("Run ") + bundle,
+                        OwnedPointer<JobTask>(new RunTask(*context.configuration, settings)),
+                        waitSeconds, project.directory, serial);
     }
+private:
+    PortOwnerFunction findOwner;
 };
 
 }  // namespace
 
-OwnedPointer<Tool> CreateAppRunTool() {
-    return OwnedPointer<Tool>(new AppRunTool());
+OwnedPointer<Tool> CreateAppRunTool(PortOwnerFunction lookup) {
+    return OwnedPointer<Tool>(new AppRunTool(lookup));
 }
 
 }  // namespace HarmonyMcp

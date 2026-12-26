@@ -8,6 +8,9 @@
 
 namespace HarmonyMcp {
 
+// Incremental event boundary check for long-lived HTTP responses.
+size_t DocsReplyEnd(const String& body, size_t& scanned, size_t& eventStart);
+
 // Way to the server, replaced by a fake in tests.
 class DocsTransport {
 public:

@@ -1,3 +1,4 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { AppStore } from '../model/AppStore';
 import { Priority, PRIORITY_NAMES, TAG_NAMES, TaskItem } from '../model/Models';
 
@@ -42,7 +43,7 @@ export struct TaskEditor {
     Text(label)
       .fontSize(13)
       .height(32)
-      .padding({ left: 16, right: 16 })
+      .padding({ start: LengthMetrics.vp(12), end: LengthMetrics.vp(12) })
       .borderRadius(16)
       .textAlign(TextAlign.Center)
       .backgroundColor(selected ? $r('app.color.brand') : $r('app.color.bg_soft'))
@@ -53,12 +54,12 @@ export struct TaskEditor {
 
   build() {
     Column({ space: 16 }) {
-      Text(this.task ? '编辑任务' : '新建任务')
+      Text(this.task ? $r('app.string.core_task_edit') : $r('app.string.core_task_new'))
         .fontSize(20)
         .fontWeight(FontWeight.Bold)
         .fontColor($r('app.color.text_primary'))
 
-      TextInput({ text: this.name, placeholder: '任务标题' })
+      TextInput({ text: this.name, placeholder: $r('app.string.core_title_hint') })
         .id('editor_title')
         .height(44)
         .maxLength(40)
@@ -66,7 +67,7 @@ export struct TaskEditor {
           this.name = value;
         })
 
-      TextArea({ text: this.note, placeholder: '备注（可选）' })
+      TextArea({ text: this.note, placeholder: $r('app.string.core_note_hint') })
         .id('editor_note')
         .height(88)
         .maxLength(120)
@@ -74,33 +75,34 @@ export struct TaskEditor {
           this.note = value;
         })
 
-      Text('优先级')
+      Text($r('app.string.core_priority'))
         .fontSize(13)
         .fontColor($r('app.color.text_secondary'))
 
       Row({ space: 8 }) {
-        ForEach(PRIORITY_NAMES, (label: string, index: number) => {
-          this.chip(label, `editor_priority_${index}`, this.priority === index, () => this.pickPriority(index));
+        ForEach(PRIORITY_NAMES, (_label: string, index: number) => {
+          this.chip(this.store.priorityName(index), `editor_priority_${index}`, this.priority === index,
+            () => this.pickPriority(index));
         }, (label: string, index: number) => `${label}-${this.priority === index}`)
       }
 
-      Text('标签')
+      Text($r('app.string.core_tag'))
         .fontSize(13)
         .fontColor($r('app.color.text_secondary'))
 
       Row({ space: 8 }) {
         ForEach(TAG_NAMES, (value: string, index: number) => {
-          this.chip(value, `editor_tag_${index}`, this.tag === value, () => this.pickTag(value));
+          this.chip(this.store.tagName(value), `editor_tag_${index}`, this.tag === value, () => this.pickTag(value));
         }, (value: string) => `${value}-${this.tag === value}`)
       }
 
       Row({ space: 12 }) {
-        Button('取消')
+        Button($r('app.string.core_cancel'))
           .id('editor_cancel')
           .backgroundColor($r('app.color.bg_soft'))
           .fontColor($r('app.color.text_primary'))
           .onClick(() => this.onClose())
-        Button('保存')
+        Button($r('app.string.core_save'))
           .id('editor_save')
           .backgroundColor($r('app.color.brand'))
           .fontColor($r('app.color.on_brand'))

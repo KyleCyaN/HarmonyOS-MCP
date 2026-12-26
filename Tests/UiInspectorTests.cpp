@@ -114,6 +114,26 @@ TEST_CASE(UiTreeBroken) {
     CHECK(problem.IsEmpty());
 }
 
+TEST_CASE(UiTreeRejectsMalformedBranchesAndKeepsEmptyLayouts) {
+    Array<UiNode> nodes;
+    String problem;
+    const char* invalid[] = {
+        "{}", R"({"error": "failed"})", "[null]", R"({"attributes":"invalid"})",
+        R"({"attributes":{"type":"root"},"children":{}})",
+        R"({"attributes":{"type":"root"},"children":[{}]})",
+        R"([{"attributes":{"type":"Text"}},{"attributes":{"type":"Button","bounds":"bad"}}])"
+    };
+    for (const char* tree : invalid) {
+        CHECK(!ParseUiTree(tree, nodes, problem));
+        CHECK(nodes.IsEmpty());
+        CHECK(!problem.IsEmpty());
+    }
+    CHECK(ParseUiTree("[]", nodes, problem));
+    CHECK(nodes.IsEmpty());
+    CHECK(ParseUiTree(R"({"attributes":{},"children":[]})", nodes, problem));
+    CHECK(nodes.IsEmpty());
+}
+
 TEST_CASE(UiTreeFind) {
     Array<UiNode> nodes;
     String problem;
@@ -178,6 +198,83 @@ TEST_CASE(UiWindowParse) {
     CHECK(!windows[1].name.IsEmpty());
 }
 
+TEST_CASE(UiWindowStrictParsing) {
+    const String table = String("----[ability]----\n----ScreenGroup 0----\n") + windowList +
+        "\nAll Focus window:\nDisplayId: 0 WindowId: 64\nSingleHand: X[0] Y[0] scale[1]\n"
+        "Total window num: 3\nHighlighted windows: 64\n";
+    REQUIRE(ParseWindowList(table, processList, true).Count() == 3);
+    CHECK(ParseWindowList(table.Replace("num: 3", "num: 4"), processList, true).IsEmpty());
+    bool countMatches = true;
+    CHECK_INTEGER(ParseWindowList(table.Replace("num: 3", "num: 4"), processList, true, &countMatches).Count(), 3);
+    CHECK(!countMatches);
+    CHECK(ParseWindowList(table.Replace("num: 3", "num: 2"), processList, true, &countMatches).IsEmpty());
+    CHECK(ParseWindowList(windowList, processList, true).IsEmpty());
+    CHECK_INTEGER(ParseWindowList(windowList, processList, true, &countMatches).Count(), 3);
+    CHECK(!countMatches);
+    CHECK(ParseWindowList(table + "Total window num: 3\n", processList, true, &countMatches).IsEmpty());
+    const String valid("other 0 78 64 1 102 0 110 0 [ 1 2 3 4 ]\n");
+    const char* const broken[] = {
+        "demo 0 77 62 1 102 0 110 0 10 5 20 10 ]\n",
+        "demo 0 77 62 [ 10 5 20 10 ]\n",
+        "demo 0 bad 62 1 102 0 110 0 [ 10 5 20 10 ]\n",
+        "demo 0 77 62 1 102 0 bad 0 [ 10 5 20 10 ]\n",
+        "demo 0 77 62 1 102 0 110 0 [ 10 5 20 10\n"
+    };
+    for (const char* row : broken) {
+        CHECK(ParseWindowList(valid + row, processList, true).IsEmpty());
+        CHECK(ParseWindowList(valid + row, processList, true, &countMatches).IsEmpty());
+        CHECK_INTEGER(ParseWindowList(valid + row, processList).Count(), 1);
+    }
+}
+
+TEST_CASE(UiStrictWindowsRejectConflictingFocusAndDuplicateIds) {
+    const String table = String(windowList) + "\nTotal window num: 3\n";
+    bool matches = false;
+    CHECK(ParseWindowList(table + "Focus window: 7\n", processList, true, &matches).IsEmpty());
+    CHECK(ParseWindowList(table + "DisplayId: 0 WindowId: 7\n", processList, true, &matches).IsEmpty());
+    CHECK(ParseWindowList(table.Replace("1937    13", "1937    64"), processList, true, &matches).IsEmpty());
+    CHECK(ParseWindowList(table + "DisplayId: 0 WindowId: 64\nDisplayId: 0 WindowId: 7\n",
+                          processList, true, &matches).IsEmpty());
+    CHECK_INTEGER(ParseWindowList(table + "DisplayId: 0 WindowId: 64\n", processList, true, &matches).Count(), 3);
+    CHECK(matches);
+}
+
+TEST_CASE(UiWindowQueryRequiresCompleteCommandsAndExactMarkers) {
+    FakeDeveco fake("UiWindowQueryRequiresCompleteCommandsAndExactMarkers");
+    REQUIRE(fake.IsReady());
+    const HdcClient client(fake.Settings(), nullptr);
+    const UiInspector inspector(client, String(serial));
+    const String rows("first 0 78 7 1 102 0 12 0 [ 0 0 40 20 ]\r\n"
+                      "harmonyMcpProcesses0 0 77 62 1 102 0 110 0 [ 10 5 20 10 ]\r\n"
+                      "Total window num: 2\r\n");
+    const String processes("harmonyMcpProcesses\r\n77 com.example.demo\r\n78 com.example.other\r\n");
+    const String done("harmonyMcpWindowsDone\r\n");
+    const String invalid[] = {
+        rows, rows + processes, rows + processes + "harmonyMcpWindowsDone1\n",
+        rows + "other harmonyMcpProcesses\r\n77 com.example.demo\r\n" + done,
+        rows + processes + processes + done, rows + processes + done + "trailing output\n"
+    };
+    String problem;
+    Array<WindowEntry> windows;
+    for (const String& output : invalid) {
+        JsonValue rule = MakeRule("hidumper", output);
+        rule.SetBoolean("rawWindowOutput", true);
+        fake.SetHdcRules(MakeHdcRules(rule).Data());
+        CHECK(!inspector.ReadWindowsWithin(windows, problem, 0, true));
+        CHECK(windows.IsEmpty());
+    }
+    JsonValue valid = MakeRule("hidumper", rows + processes + done);
+    valid.SetBoolean("rawWindowOutput", true);
+    fake.SetHdcRules(MakeHdcRules(valid).Data());
+    REQUIRE(inspector.ReadWindowsWithin(windows, problem, 0, true));
+    REQUIRE(windows.Count() == 2);
+    CHECK_INTEGER(windows[1].windowId, 62);
+    CHECK_TEXT(windows[1].bundleName.Data(), "com.example.demo");
+    const String line = FindCallLine(fake.HdcCalls(), "hidumper");
+    CHECK(line.Contains("WindowManagerService -a -a && echo && echo harmonyMcpProcesses"));
+    CHECK(line.Contains("&& ps -A -o PID,NAME && echo && echo harmonyMcpWindowsDone"));
+}
+
 TEST_CASE(UiReadTree) {
     FakeDeveco fake("UiReadTree");
     REQUIRE(fake.IsReady());
@@ -196,7 +293,56 @@ TEST_CASE(UiReadTree) {
 
     fake.SetHdcRules(MakeHdcRules(MakeRule("dumpLayout", String("failed\nharmonyMcpFile\n"))).Data());
     CHECK(!inspector.ReadTree(String(), 0, nodes, problem));
-    CHECK(problem.StartsWith(String("The device could not export its control tree: failed")));
+    CHECK(problem.StartsWith(String("The device could not export its control tree.")));
+}
+
+TEST_CASE(UiTypedAttributesPreserveFlagsAndRejectDamagedFields) {
+    Array<UiNode> nodes;
+    String problem;
+    REQUIRE(ParseUiTree(R"({"attributes":{"type":"TextInput","focused":true,"enabled":false}})", nodes, problem));
+    REQUIRE(nodes.Count() == 1);
+    CHECK(nodes[0].focused);
+    CHECK(!nodes[0].enabled);
+    CHECK(!ParseUiTree(R"({"attributes":{"type":"Button","id":[]}})", nodes, problem));
+    CHECK(!ParseUiTree(R"({"attributes":{"type":"Text","enabled":"broken"}})", nodes, problem));
+}
+
+TEST_CASE(UiInspectorDoesNotExposeFailedOutput) {
+    FakeDeveco fake("UiInspectorDoesNotExposeFailedOutput");
+    REQUIRE(fake.IsReady());
+    const HdcClient client(fake.Settings(), nullptr);
+    const UiInspector inspector(client, serial);
+    const String tree = R"({"attributes":{"type":"Text","bundleName":"com.example.other","hostWindowId":"73","text":"private-field"}})";
+    const String complete = String("DumpLayout saved to:/x\nharmonyMcpFile\n") + tree;
+    JsonValue failed = MakeRule("dumpLayout", complete);
+    failed.SetInteger("exitCode", 1);
+    JsonValue diagnostic = MakeRule("dumpLayout", "");
+    diagnostic.SetInteger("exitCode", 1);
+    diagnostic.SetText("errorOutput", tree);
+    const JsonValue rules[] = {failed, diagnostic, MakeRule("dumpLayout", tree),
+                               MakeRule("dumpLayout", tree + "\nharmonyMcpFile\n")};
+    String problem;
+    Array<UiNode> nodes;
+    for (const JsonValue& rule : rules) {
+        fake.SetHdcRules(MakeHdcRules(rule).Data());
+        CHECK(!inspector.ReadTree("com.example.demo", 62, nodes, problem));
+        CHECK(nodes.IsEmpty());
+        CHECK(!problem.IsEmpty());
+        CHECK(!problem.Contains("private-field"));
+        CHECK(!problem.Contains("com.example.other"));
+        CHECK(!problem.Contains("harmonyMcpFile"));
+    }
+
+    JsonValue windowsRule = MakeRule("hidumper", "private-window 0 77 73 1 102 0 110 0 [ 0 0 100 100 ]\n"
+                                               "harmonyMcpProcesses\n77 com.example.other\n");
+    windowsRule.SetInteger("exitCode", 1);
+    fake.SetHdcRules(MakeHdcRules(windowsRule).Data());
+    Array<WindowEntry> windows;
+    CHECK(!inspector.ReadWindows(windows, problem));
+    CHECK(windows.IsEmpty());
+    CHECK(!problem.IsEmpty());
+    CHECK(!problem.Contains("private-window"));
+    CHECK(!problem.Contains("com.example.other"));
 }
 
 TEST_CASE(UiTreeExportsTakeTurns) {
@@ -310,6 +456,115 @@ TEST_CASE(UiTreeLeftoverExport) {
     CHECK(callLine.Contains(String("while ps -A -o ARGS | grep -q '^uitest dumpLayout'; do if [ $i -ge 0 ]; then echo harmonyMcpBusy; exit; fi;")));
 }
 
+TEST_CASE(UiCaptureRejectsHiddenAndCoveredWindowsBeforeSnapshot) {
+    FakeDeveco fake("UiCaptureRejectsHiddenAndCoveredWindowsBeforeSnapshot");
+    REQUIRE(fake.IsReady());
+    const HdcClient client(fake.Settings(), nullptr);
+    const UiInspector inspector(client, String(serial));
+    const String table = String(windowList) + "\nTotal window num: 3\nharmonyMcpProcesses\n" + processList;
+    fake.SetHdcRules(MakeHdcRules(MakeRule("hidumper", table)).Data());
+    ImageResult image;
+    String problem;
+    CaptureChoice choice;
+    choice.windowId = 13;  // negative layer, valid dimensions
+    CHECK(!inspector.Capture(choice, image, problem));
+    CHECK_TEXT(problem.Data(), "The window is not shown.");
+    choice.windowId = 7;  // visible desktop behind an app
+    CHECK(!inspector.Capture(choice, image, problem));
+    CHECK(problem.Contains("cover"));
+    CHECK(FindCallLine(fake.HdcCalls(), "snapshot_display").IsEmpty());
+}
+
+TEST_CASE(UiCaptureRejectsSceneBoardDialogEvenWithFocusedApp) {
+    FakeDeveco fake("UiCaptureRejectsSceneBoardDialogEvenWithFocusedApp");
+    REQUIRE(fake.IsReady());
+    const HdcClient client(fake.Settings(), nullptr);
+    const UiInspector inspector(client, String(serial));
+    const String table("helloharmony0 0 6279 61 1 102 0 110 0 [ 10 5 20 10 ]\n"
+                       "ARK_APP_SUBWINDOW_En 0 1985 60 2128 102 0 1000 0 [ 0 0 40 20 ]\n"
+                       "Focus window: 61\nTotal window num: 2\nharmonyMcpProcesses\n"
+                       "6279 com.example.helloharmony\n1985 com.ohos.sceneboard\n");
+    JsonValue rules = JsonValue::NewArray();
+    JsonValue initialDialog = MakeRule("hidumper", table);
+    initialDialog.SetInteger("uses", 1);
+    rules.Push(initialDialog);
+    JsonValue passive = MakeRule("hidumper", table.Replace("ARK_APP_SUBWINDOW_En", "SCBCompanionView7"));
+    passive.SetInteger("uses", 3);
+    rules.Push(passive);
+    rules.Push(MakeRule("hidumper", table));
+    rules.Push(MakeRule("snapshot_display", String("success\nharmonyMcpFile\n") + samplePngBase64));
+    fake.SetHdcRules(rules.Serialize().Data());
+    ImageResult image;
+    String problem;
+    CaptureChoice app;
+    app.bundleName = "com.example.helloharmony";
+    CHECK(!inspector.Capture(app, image, problem));
+    CHECK(problem.Contains("cover"));
+    CHECK(image.bytes.IsEmpty());
+    CHECK(FindCallLine(fake.HdcCalls(), "snapshot_display").IsEmpty());
+
+    REQUIRE(inspector.Capture(app, image, problem));
+    CHECK_INTEGER(image.width, 20);
+    CHECK(!inspector.Capture(app, image, problem));
+    CHECK(problem.Contains("cover"));
+    CHECK(image.bytes.IsEmpty());
+}
+
+TEST_CASE(UiCaptureChecksWindowIdentityAroundSnapshot) {
+    FakeDeveco fake("UiCaptureChecksWindowIdentityAroundSnapshot");
+    REQUIRE(fake.IsReady());
+    const HdcClient client(fake.Settings(), nullptr);
+    const UiInspector inspector(client, String(serial));
+    const String table("demo0 0 77 5 1 102 0 110 0 [ 10 5 20 10 ]\n"
+                       "SCBGestureBack18 0 78 8 1 102 0 4102 0 [ 0 0 40 20 ]\n"
+                       "Focus window: 5\nharmonyMcpProcesses\n77 com.example.demo\n78 com.ohos.sceneboard\n");
+    JsonValue rules = JsonValue::NewArray();
+    JsonValue first = MakeRule("hidumper", table);
+    first.SetInteger("uses", 3);
+    rules.Push(first);
+    rules.Push(MakeRule("hidumper", table.Replace("77", "79")));
+    rules.Push(MakeRule("snapshot_display", String("success\nharmonyMcpFile\n") + samplePngBase64));
+    fake.SetHdcRules(rules.Serialize().Data());
+    ImageResult image;
+    String problem;
+    CaptureChoice choice;
+    choice.windowId = 5;
+    REQUIRE(inspector.Capture(choice, image, problem));
+    CHECK_INTEGER(image.width, 20);
+    CHECK(!inspector.Capture(choice, image, problem));
+    CHECK(problem.Contains("changed"));
+    CHECK(image.bytes.IsEmpty());
+}
+
+TEST_CASE(UiCaptureRequiresMatchingDisplay) {
+    FakeDeveco fake("UiCaptureRequiresMatchingDisplay");
+    REQUIRE(fake.IsReady());
+    const String table("demo0 1 77 5 1 102 0 110 0 [ 10 5 20 10 ]\nFocus window: 5\n"
+                       "Total window num: 1\nharmonyMcpProcesses\n77 com.example.demo\n");
+    JsonValue rules = JsonValue::NewArray();
+    rules.Push(MakeRule("hidumper", table));
+    const char* headers[] = {"success: snapshot display 0", "success", "success: snapshot display 1"};
+    for (const char* header : headers) {
+        JsonValue rule = MakeRule("snapshot_display", String(header) + "\nharmonyMcpFile\n" + samplePngBase64);
+        rule.SetInteger("uses", 1);
+        rules.Push(rule);
+    }
+    fake.SetHdcRules(rules.Serialize().Data());
+    const HdcClient client(fake.Settings(), nullptr);
+    const UiInspector inspector(client, serial);
+    CaptureChoice choice;
+    choice.windowId = 5;
+    String problem;
+    ImageResult image;
+    CHECK(!inspector.Capture(choice, image, problem));
+    CHECK(image.bytes.IsEmpty());
+    CHECK(!inspector.Capture(choice, image, problem));
+    CHECK(image.bytes.IsEmpty());
+    REQUIRE(inspector.Capture(choice, image, problem));
+    CHECK_INTEGER(image.width, 20u);
+    CHECK(!FindCallLine(fake.HdcCalls(), "snapshot_display -i 1").IsEmpty());
+}
+
 TEST_CASE(UiCapture) {
     FakeDeveco fake("UiCapture");
     REQUIRE(fake.IsReady());
@@ -317,7 +572,8 @@ TEST_CASE(UiCapture) {
     const UiInspector inspector(client, String(serial));
 
     const String snapshotOutput = String("success: snapshot display 0\r\nharmonyMcpFile\r\n") + String(samplePngBase64);
-    const String windowOutput = String("demo0 0 77 5 1 102 0 110 0 [ 10 5 20 10 ] [ 0 0 ]\nharmonyMcpProcesses\n77 com.example.demo\n");
+    const String windowOutput = String("demo0 0 77 5 1 102 0 110 0 [ 10 5 20 10 ] [ 0 0 ]\n"
+                                       "Total window num: 1\nharmonyMcpProcesses\n77 com.example.demo\n");
     JsonValue rules = JsonValue::NewArray();
     rules.Push(MakeRule("snapshot_display", snapshotOutput));
     rules.Push(MakeRule("hidumper", windowOutput));
@@ -357,7 +613,7 @@ TEST_CASE(UiCapture) {
     ImageResult failedResult;
     CaptureChoice failedChoice;
     CHECK(!inspector.Capture(failedChoice, failedResult, problem));
-    CHECK(problem.StartsWith(String("The device could not take a screenshot: error: displayId 7 invalid!")));
+    CHECK_TEXT(problem.Data(), "The device could not take a screenshot.");
 }
 
 }  // namespace HarmonyMcp

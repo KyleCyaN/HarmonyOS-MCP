@@ -3,16 +3,24 @@
 #include "Adapters/AppClient.h"
 #include "Adapters/HdcClient.h"
 #include "App/Configuration.h"
-#include "Core/FileSystem.h"
 #include "Core/Path.h"
+#include "Tools/ProjectBuildTool.h"
 #include "Tools/ToolSupport.h"
 
 namespace HarmonyMcp {
 
 namespace {
 
-class AppInstallTool : public Tool {
+class DeviceAppTool : public Tool {
 public:
+    explicit DeviceAppTool(PortOwnerFunction lookup) : findOwner(lookup) {}
+protected:
+    PortOwnerFunction findOwner;
+};
+
+class AppInstallTool : public DeviceAppTool {
+public:
+    using DeviceAppTool::DeviceAppTool;
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "app_install",
@@ -33,23 +41,22 @@ public:
             return ToolResult::Failure(String("The configuration is not available."));
         }
         // Path checks come before the device is chosen.
-        Array<String> packagePaths;
+        Array<BuildArtifact> selected;
         const JsonValue* packages = arguments.Find(String("packages"));
         if (packages != nullptr) {
             for (size_t i = 0; i < packages->Count(); ++i) {
                 String resolvedPath;
                 String problem;
-                if (!context.configuration->CheckReadPath(packages->ItemAt(i).AsText(), resolvedPath, problem)) {
+                if (!CheckInstallPath(*context.configuration, packages->ItemAt(i).AsText(), resolvedPath, problem)) {
                     return ToolResult::Failure(problem);
                 }
-                if (!FileExists(resolvedPath)) {
-                    return ToolResult::Failure(String("The file does not exist: ") + resolvedPath);
+                BuildArtifact file;
+                file.path = resolvedPath;
+                file.kind = ExtensionOf(resolvedPath).ToLower().Substring(1);
+                if (!InspectArtifact(file, problem)) {
+                    return ToolResult::Failure(problem);
                 }
-                const String extension = ExtensionOf(resolvedPath).ToLower();
-                if (extension != String(".hap") && extension != String(".hsp")) {
-                    return ToolResult::Failure(String("Only .hap and .hsp files can be installed: ") + resolvedPath);
-                }
-                packagePaths.Push(resolvedPath);
+                selected.Push(Move(file));
             }
         }
         String serial;
@@ -58,20 +65,31 @@ public:
         if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
-        const AppClient apps(client, serial);
-        if (!apps.Install(packagePaths, problem)) {
+        LocalDeviceIdentity identity;
+        if (!identity.Capture(serial, problem, findOwner)) {
+            return ToolResult::Failure(problem);
+        }
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
+        const AppClient apps(client, serial, &identity);
+        InstallSnapshot snapshot;
+        if (!snapshot.Prepare(*context.configuration, String(), selected, problem) ||
+            !apps.Install(snapshot.Paths(), problem)) {
             return ToolResult::Failure(problem);
         }
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
         data.SetBoolean(String("installed"), true);
-        data.Set(String("packages"), TextArrayToJson(packagePaths));
+        data.Set(String("packages"), TextArrayToJson(snapshot.Paths()));
         return ToolResult::SuccessWithData(data);
     }
 };
 
-class AppUninstallTool : public Tool {
+class AppUninstallTool : public DeviceAppTool {
 public:
+    using DeviceAppTool::DeviceAppTool;
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "app_uninstall",
@@ -105,7 +123,15 @@ public:
         if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
-        const AppClient apps(client, serial);
+        LocalDeviceIdentity identity;
+        if (!identity.Capture(serial, problem, findOwner)) {
+            return ToolResult::Failure(problem);
+        }
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
+        const AppClient apps(client, serial, &identity);
         if (!apps.Uninstall(app, keepData, problem)) {
             return ToolResult::Failure(problem);
         }
@@ -117,8 +143,9 @@ public:
     }
 };
 
-class AppLaunchTool : public Tool {
+class AppLaunchTool : public DeviceAppTool {
 public:
+    using DeviceAppTool::DeviceAppTool;
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "app_launch",
@@ -133,6 +160,7 @@ public:
             "\"restart\":{\"type\":\"boolean\",\"description\":\"Stop the app first. Default false.\"},"
             "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
             "},\"required\":[\"app\"],\"additionalProperties\":false}");
+        description.destructive = true;  // restart can discard unsaved app state
         return description;
     }
 
@@ -172,25 +200,27 @@ public:
                 request.parameters.Push(Move(parameter));
             }
         }
-        const bool restart = arguments.GetBoolean(String("restart"), false);
+        request.restart = arguments.GetBoolean(String("restart"), false);
         String serial;
         String problem;
         const HdcClient client(*context.configuration, context.cancellation);
         if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
-        const AppClient apps(client, serial);
-        if (restart && !apps.Stop(app, problem)) {
+        LocalDeviceIdentity identity;
+        if (!identity.Capture(serial, problem, findOwner)) {
             return ToolResult::Failure(problem);
         }
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
+        const AppClient apps(client, serial, &identity);
         LaunchReport report;
         if (!apps.Launch(request, report, problem)) {
             return ToolResult::Failure(problem);
         }
-        Array<int64_t> processIds;
-        if (!apps.FindProcesses(app, processIds, problem)) {
-            return ToolResult::Failure(problem);
-        }
+        const Array<int64_t>& processIds = report.processIds;
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
         data.SetText(String("app"), app);
@@ -212,8 +242,9 @@ public:
     }
 };
 
-class AppStopTool : public Tool {
+class AppStopTool : public DeviceAppTool {
 public:
+    using DeviceAppTool::DeviceAppTool;
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "app_stop",
@@ -223,6 +254,7 @@ public:
             "\"app\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"Bundle name, for example com.example.demo.\"},"
             "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
             "},\"required\":[\"app\"],\"additionalProperties\":false}");
+        description.destructive = true;
         description.idempotent = true;
         return description;
     }
@@ -241,7 +273,15 @@ public:
         if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
-        const AppClient apps(client, serial);
+        LocalDeviceIdentity identity;
+        if (!identity.Capture(serial, problem, findOwner)) {
+            return ToolResult::Failure(problem);
+        }
+        SystemLock reservation(DeviceLockName(serial));
+        if (reservation.Lock(0, context.cancellation) != LockOutcome::Locked) {
+            return ToolResult::Failure("Cannot reserve the device. Check running jobs.");
+        }
+        const AppClient apps(client, serial, &identity);
         if (!apps.Stop(app, problem)) {
             return ToolResult::Failure(problem);
         }
@@ -280,8 +320,8 @@ public:
         }
         String serial;
         String problem;
-        const HdcClient client(*context.configuration, context.cancellation);
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        HdcClient client(*context.configuration, context.cancellation);
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         const AppClient apps(client, serial);
@@ -350,19 +390,35 @@ public:
 }  // namespace
 
 OwnedPointer<Tool> CreateAppInstallTool() {
-    return OwnedPointer<Tool>(new AppInstallTool());
+    return CreateAppInstallTool(FindPortOwner);
+}
+
+OwnedPointer<Tool> CreateAppInstallTool(PortOwnerFunction lookup) {
+    return OwnedPointer<Tool>(new AppInstallTool(lookup));
 }
 
 OwnedPointer<Tool> CreateAppUninstallTool() {
-    return OwnedPointer<Tool>(new AppUninstallTool());
+    return CreateAppUninstallTool(FindPortOwner);
+}
+
+OwnedPointer<Tool> CreateAppUninstallTool(PortOwnerFunction lookup) {
+    return OwnedPointer<Tool>(new AppUninstallTool(lookup));
 }
 
 OwnedPointer<Tool> CreateAppLaunchTool() {
-    return OwnedPointer<Tool>(new AppLaunchTool());
+    return CreateAppLaunchTool(FindPortOwner);
+}
+
+OwnedPointer<Tool> CreateAppLaunchTool(PortOwnerFunction lookup) {
+    return OwnedPointer<Tool>(new AppLaunchTool(lookup));
 }
 
 OwnedPointer<Tool> CreateAppStopTool() {
-    return OwnedPointer<Tool>(new AppStopTool());
+    return CreateAppStopTool(FindPortOwner);
+}
+
+OwnedPointer<Tool> CreateAppStopTool(PortOwnerFunction lookup) {
+    return OwnedPointer<Tool>(new AppStopTool(lookup));
 }
 
 OwnedPointer<Tool> CreateAppInfoTool() {

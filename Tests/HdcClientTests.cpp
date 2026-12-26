@@ -3,7 +3,10 @@
 #include "Adapters/HdcClient.h"
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
+#include "Core/WideString.h"
 #include "FakeDeveco.h"
+
+#include <windows.h>
 
 namespace HarmonyMcp {
 
@@ -83,6 +86,7 @@ TEST_CASE(HdcRunWithSerial) {
     const HdcClient client(fake.Settings(), nullptr);
     const HdcOutcome outcome = client.Shell(String("127.0.0.1:5555"), String("param get x"), 10000);
     CHECK(outcome.succeeded);
+    CHECK(outcome.started);
     CHECK_TEXT(outcome.output.Data(), "phone\n");
     const JsonValue calls = fake.HdcCalls();
     REQUIRE(calls.Count() == 1);
@@ -90,6 +94,30 @@ TEST_CASE(HdcRunWithSerial) {
     REQUIRE(arguments != nullptr);
     CHECK_INTEGER(arguments->Count(), 4);
     CHECK_TEXT(arguments->ItemAt(3).AsText().Data(), "param get x");
+}
+
+TEST_CASE(HdcRejectsIncompleteOrConflictingSelection) {
+    FakeDeveco fake("HdcAmbiguousList");
+    REQUIRE(fake.IsReady());
+    const HdcClient client(fake.Settings(), nullptr);
+    const char* rows[] = {
+        R"([{"match":"list targets","output":"one\t\tUSB\tConnected\nother\tTCP\n"}])",
+        R"([{"match":"list targets","output":"one\t\tUSB\tConnected\n[Empty]\n"}])",
+        R"([{"match":"list targets","output":"one\t\tUSB\tConnected\none\tUSB\tOffline\n"}])",
+        R"([{"match":"list targets","output":"one\t\tUSB\tConnected\n\tTCP\tConnected\tlocalhost\n"}])",
+        R"([{"match":"list targets","output":"one\tUSB\tConnected\nother\tUSB\t\tlocalhost\n"}])",
+        R"([{"match":"list targets","output":"-bad\tUSB\tConnected\n"}])"
+    };
+    for (const char* rules : rows) {
+        fake.SetHdcRules(rules);
+        String serial;
+        String problem;
+        CHECK(!client.SelectDevice("", serial, problem));
+        CHECK(serial.IsEmpty());
+        CHECK(!problem.IsEmpty());
+        CHECK(!client.SelectDevice("one", serial, problem));
+        CHECK(serial.IsEmpty());
+    }
 }
 
 TEST_CASE(HdcSelectDevice) {
@@ -134,7 +162,25 @@ TEST_CASE(HdcMissingProgram) {
     const HdcClient client(configuration, nullptr);
     const HdcOutcome outcome = client.Run(MakeArguments("list", "targets"), 10000);
     CHECK(!outcome.succeeded);
+    CHECK(!outcome.started);
     CHECK_TEXT(outcome.problem.Data(), "hdc was not found. Run env_doctor for details.");
+}
+
+TEST_CASE(HdcStartedDistinguishesCancelledBeforeStartAndDeviceFailure) {
+    FakeDeveco fake("HdcStarted");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"([{"match":"shell","output":"[Fail]device unavailable"}])");
+    Event cancel;
+    const HdcClient client(fake.Settings(), &cancel);
+    cancel.Signal();
+    const HdcOutcome skipped = client.Shell("127.0.0.1:5555", "param get x", 10000);
+    CHECK(!skipped.succeeded);
+    CHECK(!skipped.started);
+    CHECK_INTEGER(fake.HdcCalls().Count(), 0);
+    const HdcOutcome rejected = client.ForCleanup().Shell("127.0.0.1:5555", "param get x", 10000);
+    CHECK(!rejected.succeeded);
+    CHECK(rejected.started);
+    CHECK_INTEGER(fake.HdcCalls().Count(), 1);
 }
 
 TEST_CASE(HdcTimeout) {
@@ -144,7 +190,11 @@ TEST_CASE(HdcTimeout) {
     const HdcClient client(fake.Settings(), nullptr);
     const HdcOutcome outcome = client.Run(MakeArguments("slow"), 1000);
     CHECK(!outcome.succeeded);
-    CHECK_TEXT(outcome.problem.Data(), "hdc did not answer within 1 seconds.");
+    CHECK(outcome.started);
+    CHECK_TEXT(outcome.problem.Data(), "hdc did not answer within 1 second.");
+    const HdcOutcome fraction = client.Run(MakeArguments("slow"), 375);
+    CHECK(!fraction.succeeded);
+    CHECK_TEXT(fraction.problem.Data(), "hdc did not answer within 375 ms.");
 }
 
 TEST_CASE(HdcEncodeCommand) {
@@ -240,6 +290,67 @@ TEST_CASE(HdcSendOtherName) {
     CHECK(cacheOutcome.problem.Contains(String("set cacheRoot")));
 }
 
+TEST_CASE(HdcSendReadOnlyCopyIsRemovedEvenAfterFailure) {
+    FakeDeveco fake("HdcReadOnlyTransfer");
+    REQUIRE(fake.IsReady());
+    const String root = fake.Settings().projectRoots[0];
+    const String path = JoinPath(root, "\xE4\xB8\xAD.txt");
+    const WideString native(ExtendedPath(path));
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(root, error));
+    REQUIRE(WriteWholeFile(path, "payload", error));
+    REQUIRE(SetFileAttributesW(native.Data(), FILE_ATTRIBUTE_READONLY));
+    const HdcClient client(fake.Settings(), nullptr);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        fake.SetHdcRules(attempt == 0
+            ? R"([{"match":"shell"},{"match":"file send","output":"FileTransfer finish"}])"
+            : R"([{"match":"shell"},{"match":"file send","output":"[Fail]send failed"}])");
+        const HdcOutcome result = client.SendPath("127.0.0.1:5555", path, "/data/local/tmp/data.txt", 10000);
+        CHECK(result.succeeded == (attempt == 0));
+        CHECK(result.started);
+        if (attempt == 1) {
+            CHECK(result.problem.Contains("send failed"));
+        }
+        Array<DirectoryEntry> entries;
+        CHECK(ListDirectory(JoinPath(fake.Settings().cacheRoot, "transfer"), entries, error));
+        CHECK(entries.IsEmpty());
+        const DWORD attributes = GetFileAttributesW(native.Data());
+        CHECK(attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_READONLY) != 0);
+    }
+    CHECK(SetFileAttributesW(native.Data(), FILE_ATTRIBUTE_NORMAL));
+}
+
+TEST_CASE(HdcSendRejectsRedirectedCacheSubdirectory) {
+    FakeDeveco fake("HdcRedirectedTransfer");
+    REQUIRE(fake.IsReady());
+    const String root = fake.Settings().projectRoots[0];
+    const String path = JoinPath(root, "\xE4\xB8\xAD.txt");
+    const String other = JoinPath(root, "other");
+    const String link = JoinPath(fake.Settings().cacheRoot, "transfer");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(other, error));
+    REQUIRE(WriteWholeFile(path, "payload", error));
+    const DWORD flags = SYMBOLIC_LINK_FLAG_DIRECTORY | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE;
+    if (!CreateSymbolicLinkW(WideString(link).Data(), WideString(other).Data(), flags)) {
+        const DWORD linkError = GetLastError();
+        CHECK(linkError == ERROR_PRIVILEGE_NOT_HELD || linkError == ERROR_INVALID_PARAMETER || linkError == ERROR_ACCESS_DENIED);
+        return;
+    }
+    fake.SetHdcRules(R"([{"match":"shell"},{"match":"file send","output":"FileTransfer finish"}])");
+    const HdcClient client(fake.Settings(), nullptr);
+    const HdcOutcome result = client.SendPath("127.0.0.1:5555", path, "/data/local/tmp/data.txt", 10000);
+    CHECK(!result.succeeded);
+    CHECK(result.problem.Contains("redirected"));
+    const JsonValue calls = fake.HdcCalls();
+    for (size_t i = 0; i < calls.Count(); ++i) {
+        CHECK(!calls.ItemAt(i).GetText("line").Contains("file send"));
+    }
+    Array<DirectoryEntry> entries;
+    CHECK(ListDirectory(other, entries, error));
+    CHECK(entries.IsEmpty());
+    CHECK(RemoveEmptyDirectory(link, error));
+}
+
 TEST_CASE(HdcSendDevicePath) {
     FakeDeveco fake("HdcSendDevicePath");
     REQUIRE(fake.IsReady());
@@ -260,13 +371,77 @@ TEST_CASE(HdcSendUnconfirmed) {
     CHECK_TEXT(outcome.problem.Data(), "hdc did not confirm the transfer: strange");
 }
 
+TEST_CASE(HdcReceiveDirectoryCommitConflictPreservesFile) {
+    FakeDeveco fake("HdcDirectoryCommitConflict");
+    REQUIRE(fake.IsReady());
+    const String parent = fake.Settings().projectRoots[0];
+    const String target = JoinPath(parent, "existing");
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(parent, error));
+    REQUIRE(WriteWholeFile(target, "original", error));
+    fake.SetHdcRules(R"([{"match":"file recv","output":"FileTransfer finish","receiveDirectory":true,"receiveContent":"data"}])");
+    const HdcClient client(fake.Settings(), nullptr);
+    const HdcOutcome outcome = client.ReceivePath("127.0.0.1:5555", "/data/tree", target, 10000, true);
+    CHECK(!outcome.succeeded);
+    CHECK(outcome.started);
+    CHECK(outcome.problem.Contains("could not be renamed"));
+    String content;
+    REQUIRE(ReadWholeFile(target, 64, content, error));
+    CHECK_TEXT(content.Data(), "original");
+    Array<DirectoryEntry> entries;
+    REQUIRE(ListDirectory(parent, entries, error));
+    CHECK_INTEGER(entries.Count(), 1);
+}
+
+TEST_CASE(HdcReceiveDirectoryCancellationCleansPartialTree) {
+    FakeDeveco fake("HdcCancelledDirectory");
+    REQUIRE(fake.IsReady());
+    const String parent = fake.Settings().projectRoots[0];
+    uint32_t error = 0;
+    REQUIRE(CreateDirectories(parent, error));
+    fake.SetHdcRules(R"([{"match":"file recv","output":"FileTransfer finish","receiveDirectory":true,"receiveContent":"data","delayMilliseconds":10000}])");
+    Event cancel;
+    const HdcClient client(fake.Settings(), &cancel);
+    struct ReceiveCall {
+        const HdcClient& client;
+        String target;
+        HdcOutcome outcome;
+    };
+    ReceiveCall call{client, JoinPath(parent, "copy"), HdcOutcome()};
+    Thread worker;
+    REQUIRE(worker.Start([](void* context) {
+        ReceiveCall& current = *static_cast<ReceiveCall*>(context);
+        current.outcome = current.client.ReceivePath("127.0.0.1:5555", "/data/tree", current.target, 15000);
+    }, &call));
+    bool started = false;
+    for (int i = 0; i < 500 && !worker.Wait(10); ++i) {
+        const JsonValue calls = fake.HdcCalls();
+        if (calls.Count() == 1) {
+            const String folder = calls.ItemAt(0).GetText("directory");
+            if (FileExists(JoinPath(folder, "harmonyMcp-data\\nested\\data.txt"))) {
+                started = true;
+                break;
+            }
+        }
+    }
+    cancel.Signal();
+    REQUIRE(worker.Wait(5000));
+    CHECK(started);
+    CHECK(!call.outcome.succeeded);
+    CHECK(call.outcome.started);
+    CHECK(call.outcome.problem.Contains("cancelled"));
+    Array<DirectoryEntry> entries;
+    REQUIRE(ListDirectory(parent, entries, error));
+    CHECK(entries.IsEmpty());
+}
+
 TEST_CASE(HdcReceiveOtherName) {
     FakeDeveco fake("HdcReceiveOtherName");
     REQUIRE(fake.IsReady());
     fake.SetHdcRules("[{\"match\":\"file recv\",\"output\":\"FileTransfer finish\"}]");
     const HdcClient client(fake.Settings(), nullptr);
     const HdcOutcome outcome = client.ReceivePath(String("127.0.0.1:5555"), String("/data/a.txt"),
-                                                  fake.ScratchDirectory() + String("\\\xE4\xB8\xAD.txt"), 10000);
+                                                  JoinPath(fake.Settings().projectRoots[0], "\xE4\xB8\xAD.txt"), 10000);
     CHECK(!outcome.succeeded);
     CHECK(outcome.problem.StartsWith(String("The received file could not be renamed: ")));
     const JsonValue calls = fake.HdcCalls();

@@ -35,7 +35,10 @@ String LastShellCommand(const JsonValue& calls) {
     if (shellStart == String::notFound) {
         return line;
     }
-    return line.Substring(shellStart + String(" shell ").Length());
+    const String command = line.Substring(shellStart + String(" shell ").Length());
+    const size_t marker = command.IndexOf("\necho harmonyMcpExit-");
+    CHECK(marker != String::notFound && command.EndsWith("=$?"));
+    return command.Substring(0, marker);
 }
 
 bool ReadWith(FakeDeveco& fake, const char* rulesJson, const LogQuery& query, LogAnswer& answer, String& problem) {

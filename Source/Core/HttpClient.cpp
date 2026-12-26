@@ -52,7 +52,12 @@ HttpResult Failure(const String& problem) {
 
 }  // namespace
 
-HttpResult PostJson(const String& url, const String& body, uint32_t timeoutMilliseconds, size_t maximumBytes, const Event* cancellation) {
+HttpResult PostJson(const String& url, const String& body, uint32_t timeoutMilliseconds, size_t maximumBytes, const Event* cancellation,
+                    HttpReplyEnd replyEnd) {
+    const uint64_t deadline = GetTickCount64() + timeoutMilliseconds;
+    if (cancellation && cancellation->IsSignaled()) {
+        return Failure("The operation was cancelled.");
+    }
     if (url.Length() > static_cast<size_t>(INT_MAX)) {
         return Failure(String("The address is not valid: ") + url);
     }
@@ -96,16 +101,37 @@ HttpResult PostJson(const String& url, const String& body, uint32_t timeoutMilli
         return Failure(String("The server could not be reached: ") + DescribeWinHttpError(GetLastError()));
     }
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(request.Value(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+    if (!WinHttpSetOption(request.Value(), WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+        return Failure("Could not disable HTTP redirects.");
+    }
+    const auto prepare = [&]() {
+        const uint64_t now = GetTickCount64();
+        if ((cancellation && cancellation->IsSignaled()) || now >= deadline) {
+            return false;
+        }
+        const int remaining = static_cast<int>(deadline - now);
+        const int connectionLimit = remaining < 10000 ? remaining : 10000;
+        return WinHttpSetTimeouts(request.Value(), connectionLimit, connectionLimit, remaining, remaining) != FALSE;
+    };
+    const auto interrupted = [&]() {
+        return Failure(cancellation && cancellation->IsSignaled() ? "The operation was cancelled." :
+            "The HTTP request timed out or its timeout could not be set.");
+    };
 
     const wchar_t* const headers = L"Content-Type: application/json\r\nAccept: application/json, text/event-stream\r\n";
     if (body.Length() > static_cast<size_t>(INT_MAX)) {
         return Failure(String("The request is too large."));
     }
     const DWORD bodyLength = static_cast<DWORD>(body.Length());
+    if (!prepare()) {
+        return interrupted();
+    }
     if (!WinHttpSendRequest(request.Value(), headers, static_cast<DWORD>(-1L),
         const_cast<char*>(body.Data()), bodyLength, bodyLength, 0)) {
         return Failure(String("The server could not be reached: ") + DescribeWinHttpError(GetLastError()));
+    }
+    if (!prepare()) {
+        return interrupted();
     }
     if (!WinHttpReceiveResponse(request.Value(), nullptr)) {
         return Failure(String("The server could not be reached: ") + DescribeWinHttpError(GetLastError()));
@@ -119,14 +145,19 @@ HttpResult PostJson(const String& url, const String& body, uint32_t timeoutMilli
 
     HttpResult result;
     result.statusCode = static_cast<uint32_t>(statusCode);
+    size_t scanned = 0;
+    size_t eventStart = 0;
     for (;;) {
-        if (cancellation != nullptr && cancellation->IsSignaled()) {
-            return Failure(String("The operation was cancelled."));
+        if (!prepare()) {
+            return interrupted();
         }
         char buffer[16384];
         DWORD bytesRead = 0;
         if (!WinHttpReadData(request.Value(), buffer, sizeof(buffer), &bytesRead)) {
             return Failure(String("The server could not be reached: ") + DescribeWinHttpError(GetLastError()));
+        }
+        if (GetTickCount64() >= deadline || (cancellation && cancellation->IsSignaled())) {
+            return interrupted();
         }
         if (bytesRead == 0) {
             break;
@@ -135,6 +166,13 @@ HttpResult PostJson(const String& url, const String& body, uint32_t timeoutMilli
             return Failure(String("The answer of the server is too large."));
         }
         result.body.Append(buffer, bytesRead);
+        if (replyEnd && statusCode == 200) {
+            const size_t end = replyEnd(result.body, scanned, eventStart);
+            if (end && end <= result.body.Length()) {
+                result.body = result.body.Substring(0, end);
+                break;
+            }
+        }
     }
     if (statusCode != 200) {
         result.problem = String::Format("The server answered with status %lu.", static_cast<unsigned long>(statusCode));

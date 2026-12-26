@@ -2,6 +2,7 @@
 
 #include "Core/Array.h"
 #include "Core/Json.h"
+#include "Core/PortOwner.h"
 #include "Core/String.h"
 
 namespace HarmonyMcp {
@@ -31,8 +32,10 @@ struct Configuration {
     String cacheRoot;                   // empty: not set
     bool allowSystemDrive = false;
     bool allowDeviceShell = false;
+    PortOwnerFunction deviceOwner = FindPortOwner; // Runtime dependency, never read from configuration files.
 
     String SdkPath() const;             // <devecoHome>\sdk
+    JsonValue ReadSdkMetadata() const;  // data from default/sdk-pkg.json, null if unavailable
     String HdcPath() const;             // <devecoHome>\sdk\default\openharmony\toolchains\hdc.exe
     String EmulatorPath() const;        // <devecoHome>\tools\emulator\Emulator.exe
     String NodePath() const;            // <devecoHome>\tools\node\node.exe
@@ -44,6 +47,39 @@ struct Configuration {
     // Both return the real path in resolvedPath, or false and a message for the user in problem.
     bool CheckReadPath(const String& path, String& resolvedPath, String& problem) const;
     bool CheckWritePath(const String& path, String& resolvedPath, String& problem) const;
+    bool PrepareCacheDirectory(const String& name, String& directory, String& problem) const;
+
+    // Load-time destinations. Re-resolving a changed junction must not grant a new root.
+    Array<String> boundProjectRoots;
+    String boundCacheRoot;
+};
+
+// Keep each directory on the resolved path open without delete sharing until
+// the last write. Pass the destination returned by the initial CheckWritePath.
+class ProtectedOutputDirectory {
+public:
+    ProtectedOutputDirectory() = default;
+    ProtectedOutputDirectory(const ProtectedOutputDirectory&) = delete;
+    ProtectedOutputDirectory& operator=(const ProtectedOutputDirectory&) = delete;
+    ~ProtectedOutputDirectory();
+    bool Open(const Configuration& configuration, const String& directory, String& problem, bool newTree = false);
+    bool Write(const String& file, const String& content, bool overwrite, String& problem);
+    // In newTree mode, only newly created children may be used. Until Commit
+    // their original handles allow a rollback without deleting a replacement.
+    void Commit() noexcept;
+    void Rollback(String& problem);
+private:
+    struct Entry {
+        String path;
+        void* handle = nullptr;
+        bool created = false;
+    };
+    bool Pin(const String& directory, bool requireNew, String& problem);
+    void Close(bool rollback, String* problem);
+    const Configuration* settings = nullptr;
+    String base;
+    Array<Entry> entries;
+    bool creating = false;
 };
 
 // configurationFile may be empty. False only for an unreadable or invalid file or value; problem explains it.

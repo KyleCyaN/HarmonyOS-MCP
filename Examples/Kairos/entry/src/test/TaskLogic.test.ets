@@ -9,17 +9,24 @@ import {
   lastDays,
   streakDays,
   completionRate,
+  FocusCountdown,
   formatClock,
   heatLevel
 } from '../main/ets/model/TaskLogic';
 import {
+  AppData,
+  DATA_VERSION,
+  decodeAppData,
   DayValue,
   FocusRecord,
   Priority,
   TaskItem,
-  TaskStatus
+  TaskStatus,
+  ThemeMode,
+  uniqueItemId
 } from '../main/ets/model/Models';
-import { createSampleRecords, createSampleTasks } from '../main/ets/model/SampleData';
+import { createSampleRecords, createSamples, createSampleTasks } from '../main/ets/model/SampleData';
+import { SaveQueue } from '../main/ets/model/SaveQueue';
 
 // Winter date: the engine for local tests on Windows ignores daylight saving time.
 const NOW: number = new Date(2026, 0, 21, 15, 30, 0).getTime();
@@ -53,8 +60,33 @@ function createRecord(id: string, minutes: number, finishedAt: number): FocusRec
   return record;
 }
 
+function englishTag(tag: string): string {
+  return tag === '工作' ? 'Work' : tag;
+}
+
 export default function taskLogicTest() {
   describe('TaskLogicSuite', () => {
+    it('focusPauseKeepsFractionalSecondsAndDeadline', 0, () => {
+      const timer = new FocusCountdown();
+      timer.start(1000, 60);
+      expect(timer.pause(60750)).assertEqual(1);
+      timer.resume(100000);
+      expect(timer.remaining(100249)).assertEqual(1);
+      expect(timer.pause(100250)).assertEqual(0);
+      timer.start(100251, 60);
+      expect(timer.remaining(100251)).assertEqual(60);
+      expect(timer.remaining(200000)).assertEqual(0);
+    });
+
+    it('repeatedClockDoesNotReuseSavedIds', 0, () => {
+      const task = createTask('task-100-1', 'A', Priority.Low, TaskStatus.Todo, 100, 0);
+      const record = createRecord('record-100-1', 5, 100);
+      record.taskId = 'task-100-1-1';
+      expect(uniqueItemId('task-100-1', [task], [record])).assertEqual('task-100-1-2');
+      expect(uniqueItemId('record-100-1', [task], [record])).assertEqual('record-100-1-1');
+      expect(uniqueItemId('task-101-1', [task], [record])).assertEqual('task-101-1');
+    });
+
     it('startOfDayRemovesTheTime', 0, () => {
       expect(startOfDay(NOW)).assertEqual(new Date(2026, 0, 21).getTime());
     });
@@ -86,6 +118,32 @@ export default function taskLogicTest() {
       expect(byLow.length).assertEqual(1);
       expect(byLow[0].title).assertEqual('beta');
       expect(filterTasks(list, TaskStatus.Todo, 'zzz', -1).length).assertEqual(0);
+    });
+
+    it('filterMatchesStoredAndTranslatedTags', 0, () => {
+      const list: TaskItem[] = [
+        createTask('a', 'Alpha', Priority.High, TaskStatus.Todo, 1, 0),
+        createTask('b', 'Beta', Priority.Low, TaskStatus.Todo, 2, 0),
+        createTask('c', 'Gamma', Priority.High, TaskStatus.Doing, 3, 0)
+      ];
+      const matches: TaskItem[] = filterTasks(list, TaskStatus.Todo, ' wOrK ', Priority.High, englishTag);
+      expect(matches.length).assertEqual(1);
+      expect(matches[0].id).assertEqual('a');
+      expect(matches[0].tag).assertEqual('工作');
+      expect(filterTasks(list, TaskStatus.Todo, '工作', -1, englishTag).length).assertEqual(2);
+      expect(filterTasks(list, TaskStatus.Todo, 'Work', -1).length).assertEqual(0);
+    });
+
+    it('translatedSearchPreservesUserTextAndCustomTags', 0, () => {
+      const task: TaskItem = createTask('a', '工作 Report', Priority.Low, TaskStatus.Todo, 1, 0);
+      task.note = '备注 Appendix';
+      task.tag = '自定义';
+      expect(filterTasks([task], TaskStatus.Todo, 'report', -1, englishTag).length).assertEqual(1);
+      expect(filterTasks([task], TaskStatus.Todo, 'appendix', -1, englishTag).length).assertEqual(1);
+      expect(filterTasks([task], TaskStatus.Todo, '自定义', -1, englishTag).length).assertEqual(1);
+      expect(task.title).assertEqual('工作 Report');
+      expect(task.note).assertEqual('备注 Appendix');
+      expect(task.tag).assertEqual('自定义');
     });
 
     it('moveTaskSetsAndClearsTheTime', 0, () => {
@@ -125,7 +183,7 @@ export default function taskLogicTest() {
       const values: string = days.map((day: DayValue): string => `${day.value}`).join(',');
       expect(values).assertEqual('50,0,25');
       const labels: string = days.map((day: DayValue): string => day.label).join(',');
-      expect(labels).assertEqual('周一,周二,今天');
+      expect(labels).assertEqual('Mon,Tue,today');
     });
 
     it('streakKeepsRunningBeforeTheFirstSession', 0, () => {
@@ -175,10 +233,132 @@ export default function taskLogicTest() {
       expect(heatLevel(100)).assertEqual(4);
     });
 
+    it('savedDataRoundTripsIncludingEmptyLists', 0, () => {
+      const data: AppData = {
+        version: DATA_VERSION,
+        tasks: [createTask('task', 'My task', Priority.High, TaskStatus.Todo, NOW, 0)],
+        records: [createRecord('record', 25, NOW)],
+        dailyGoal: 90,
+        themeMode: ThemeMode.Dark
+      };
+      const loaded = decodeAppData(JSON.stringify(data));
+      expect(loaded?.tasks[0].title).assertEqual('My task');
+      expect(loaded?.records[0].minutes).assertEqual(25);
+      data.tasks = [];
+      data.records = [];
+      expect(decodeAppData(JSON.stringify(data))?.tasks.length).assertEqual(0);
+    });
+
+    it('rejectsDuplicateSavedIdentities', 0, () => {
+      const task = createTask('shared', 'One', Priority.Low, TaskStatus.Todo, NOW, 0);
+      const record = createRecord('shared', 5, NOW);
+      const data: AppData = {
+        version: DATA_VERSION,
+        tasks: [task],
+        records: [record],
+        dailyGoal: 90,
+        themeMode: ThemeMode.System
+      };
+      expect(decodeAppData(JSON.stringify(data)) !== undefined).assertEqual(true);
+      data.tasks.push(createTask('shared', 'Two', Priority.High, TaskStatus.Doing, NOW, 0));
+      expect(decodeAppData(JSON.stringify(data)) === undefined).assertEqual(true);
+      data.tasks = [task];
+      data.records.push(createRecord('shared', 15, NOW));
+      expect(decodeAppData(JSON.stringify(data)) === undefined).assertEqual(true);
+    });
+
+    it('rejectsBrokenAndUnsupportedPreferences', 0, () => {
+      expect(decodeAppData('') === undefined).assertEqual(true);
+      expect(decodeAppData('{') === undefined).assertEqual(true);
+      expect(decodeAppData('null') === undefined).assertEqual(true);
+      const data: AppData = {
+        version: DATA_VERSION + 1,
+        tasks: [],
+        records: [],
+        dailyGoal: 90,
+        themeMode: ThemeMode.System
+      };
+      expect(decodeAppData(JSON.stringify(data)) === undefined).assertEqual(true);
+      data.version = DATA_VERSION;
+      data.records = [createRecord('record', -1, NOW)];
+      expect(decodeAppData(JSON.stringify(data)) === undefined).assertEqual(true);
+      data.records = [];
+      data.tasks = [createTask('', 'Missing ID', Priority.High, TaskStatus.Todo, NOW, 0)];
+      expect(decodeAppData(JSON.stringify(data)) === undefined).assertEqual(true);
+    });
+
+    it('retryKeepsEditsAfterPutAndFlushErrors', 0, async () => {
+      let title = 'First edit';
+      const writes: string[] = [];
+      const failures: boolean[] = [];
+      const saves = new SaveQueue((): Promise<void> => {
+        writes.push(title);
+        if (writes.length === 1) {
+          throw new Error('putSync failed');
+        }
+        if (writes.length === 2) {
+          return Promise.reject(new Error('flush failed'));
+        }
+        return Promise.resolve();
+      }, (error: Error | undefined) => {
+        failures.push(error !== undefined);
+      });
+      await saves.save();
+      expect(saves.pending).assertEqual(true);
+      title = 'Latest edit';
+      await saves.save();
+      expect(saves.pending).assertEqual(true);
+      await saves.retry();
+      expect(saves.pending).assertEqual(false);
+      await saves.retry();
+      expect(writes.join(',')).assertEqual('First edit,Latest edit,Latest edit');
+      expect(failures.join(',')).assertEqual('true,true,false');
+    });
+
+    it('editsDuringFlushAreSavedInOrder', 0, async () => {
+      let title = 'First';
+      const writes: string[] = [];
+      const failures: boolean[] = [];
+      const saves = new SaveQueue((): Promise<void> => {
+        writes.push(title);
+        return Promise.resolve();
+      }, (error: Error | undefined) => {
+        failures.push(error !== undefined);
+      });
+      const first = saves.save();
+      title = 'Second';
+      const second = saves.save();
+      title = 'Latest';
+      const latest = saves.save();
+      expect(writes.length).assertEqual(1);
+      expect(saves.pending).assertEqual(true);
+      await first;
+      await second;
+      await latest;
+      expect(writes.join(',')).assertEqual('First,Latest');
+      expect(failures.join(',')).assertEqual('false');
+      expect(saves.pending).assertEqual(false);
+    });
+
+    it('sampleCreationRequiresAllTranslations', 0, () => {
+      const incomplete = createSamples(NOW, (key: string): string => key === 'core_sample_note_7' ? '' : 'OK');
+      const fallback = createSamples(NOW, (key: string): string => key === 'core_sample_title_3' ? key : 'OK');
+      const missingFocus = createSamples(NOW, (key: string): string => key === 'core_sample_focus' ? '' : 'OK');
+      expect(incomplete === undefined).assertEqual(true);
+      expect(fallback === undefined).assertEqual(true);
+      expect(missingFocus === undefined).assertEqual(true);
+      expect(createSamples(NOW, (key: string): string => 'Translated ' + key)?.tasks.length).assertEqual(9);
+    });
+
     it('samplesAreConsistent', 0, () => {
-      const tasks: TaskItem[] = createSampleTasks(NOW);
-      const records: FocusRecord[] = createSampleRecords(NOW);
+      const tasks: TaskItem[] = createSampleTasks(NOW, (key: string): string => 'Translated ' + key);
+      const records: FocusRecord[] = createSampleRecords(NOW, 'Sample focus');
       expect(tasks.length).assertEqual(9);
+      expect(tasks[0].title).assertEqual('Translated core_sample_title_1');
+      expect(tasks[0].note).assertEqual('Translated core_sample_note_1');
+      expect(tasks[0].tag).assertEqual('工作');
+      expect(tasks[5].note).assertEqual('');
+      expect(records[0].taskTitle).assertEqual('Sample focus');
       expect(completedOn(tasks, NOW)).assertEqual(2);
       expect(focusMinutesOn(records, NOW)).assertEqual(50);
       expect(streakDays(records, NOW)).assertEqual(5);

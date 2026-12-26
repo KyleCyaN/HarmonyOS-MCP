@@ -32,7 +32,12 @@ ToolResult ToolResult::Success(const String& text) {
 
 ToolResult ToolResult::SuccessWithData(const JsonValue& data) {
     ToolResult result;
-    result.AddText(data.SerializePretty());
+    // The same data appears as both text and structured content on the wire.
+    const String text = data.SerializeWithin(32 * 1024 * 1024, true);
+    if (text.IsEmpty()) {
+        return Failure("The result is too large. Narrow the request or save the output to a file.");
+    }
+    result.AddText(text);
     result.SetData(data);
     return result;
 }

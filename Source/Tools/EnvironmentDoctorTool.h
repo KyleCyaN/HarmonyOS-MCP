@@ -17,6 +17,7 @@ struct DoctorFacts {
     bool hypervisorPresent = false;
     String imageRoot;                     // the configured directory or the default one, empty when unknown
     Array<String> installedImages;        // "HarmonyOS-7.0.0\phone_all_x86"
+    Array<String> incompleteImages;
     bool freeBytesKnown = false;
     uint64_t freeBytes = 0;               // on the drive of imageRoot
     Array<String> systemDriveFolders;     // folders with large HarmonyOS data on the system drive

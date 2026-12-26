@@ -7,6 +7,14 @@
 
 namespace HarmonyMcp {
 
+// Includes cancellation, device cleanup and process teardown.
+constexpr uint32_t shutdownBudgetMilliseconds = 15000;
+
+class Server;
+// After the reader exits, cancel pending work and drain replies and cleanup
+// within the same budget, measured from the supplied monotonic start tick.
+bool DrainSession(Server& server, JobManager& jobs, uint64_t start);
+
 struct ApplicationOptions {
     String configurationFile;           // empty: not given
     bool showVersion = false;

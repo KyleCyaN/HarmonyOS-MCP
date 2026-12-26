@@ -1,6 +1,6 @@
 # HarmonyOS-MCP
 
-[English](README.md)
+[English](README.md) · [v0.2.0 发行说明](RELEASE_NOTES.zh-CN.md) · [更新日志](CHANGELOG.zh-CN.md)
 
 [![HarmonyOS-MCP 构建、操作并测试示例应用 Kairos](Docs/Demo/kairos-demo.gif)](Docs/Demo/kairos-demo.mp4)
 
@@ -48,8 +48,8 @@
 - 文件里已经有 `mcpServers` 时，只把 `harmonyos` 这一项加进去，各项之间用逗号隔开，不要覆盖其他服务。
 - `~` 表示用户目录，也就是 `%USERPROFILE%`。文件或目录还不存在时，自己新建。
 - 下面的命令用于 PowerShell。`'--'` 的引号不能省：对用 npm 安装的客户端，PowerShell 会吞掉不带引号的两个短横线。在命令提示符（cmd）里则直接写 `--`，不加引号。
-- 单次工具调用最长约 50 秒，更久的操作会转到后台，用 `job_status` 查看。因此客户端的工具超时至少要有 60 秒。默认值偏短，或可以按服务设置的，示例里已经写好。
-- 请在配置文件里设置 `projectRoots`。不设置时会使用客户端启动服务时所在的目录，而各家客户端并不相同。
+- 建议把客户端超时设为至少 60 秒。支持 `waitSeconds` 的工具最多等待后台任务 50 秒，设为 0 可立即取得任务编号。设备选择、准备工作和响应传输也会耗时。其他同步工具的耗时取决于设备和网络。
+- 建议在配置文件里设置 `projectRoots`，让各客户端使用相同的项目目录。省略该项时，服务会先查看 `HARMONY_MCP_PROJECT_ROOTS`，再考虑客户端启动服务时所在的目录。
 
 ### 一览
 
@@ -970,12 +970,14 @@ mcpServers:
 
 ## 配置
 
-至少要设置 `projectRoots` 和 `cacheRoot`，其他配置项可以省略。配置文件用 `--config` 或环境变量 `HARMONY_MCP_CONFIG` 指定。同一项同时写在文件和环境变量里时，以文件为准。
+建议设置 `projectRoots` 和 `cacheRoot`。配置文件用 `--config` 或环境变量 `HARMONY_MCP_CONFIG` 指定。同一项同时写在文件和环境变量里时，以文件为准。
+
+省略 `projectRoots` 时，服务会读取 `HARMONY_MCP_PROJECT_ROOTS`。如果环境变量也没有提供目录，服务会尝试使用启动时的工作目录，但会排除盘符根目录、Windows 目录及其子目录。显式填写空数组（`[]`）或在数组中填写空路径会导致配置错误，服务无法启动。
 
 | 配置项 | 环境变量 | 含义 |
 |---|---|---|
 | `devecoHome` | `HARMONY_MCP_DEVECO_HOME` | DevEco Studio 所在目录。默认从注册表查找。 |
-| `projectRoots` | `HARMONY_MCP_PROJECT_ROOTS`（用 `;` 分隔） | 只读写这些目录和 `cacheRoot` 里的本机文件。默认是服务启动时所在的目录。 |
+| `projectRoots` | `HARMONY_MCP_PROJECT_ROOTS`（用 `;` 分隔） | 由绝对路径组成的数组。只读写这些目录和 `cacheRoot` 里的本机文件。 |
 | `cacheRoot` | `HARMONY_MCP_CACHE_ROOT` | ohpm 和 hvigor 的缓存目录。不设置时不能构建工程，除非把 `allowSystemDrive` 设为 `true`。 |
 | `emulatorImageRoot` | `HARMONY_MCP_IMAGE_ROOT` | 包含 `system-image` 的目录。默认使用 DevEco Studio 的设置。 |
 | `emulatorInstancePath` | `HARMONY_MCP_INSTANCE_PATH` | 模拟器所在目录。默认使用 DevEco Studio 的设置。 |
@@ -983,6 +985,8 @@ mcpServers:
 | `allowDeviceShell` | | 设为 `true` 才能使用 `device_shell`。默认 `false`。 |
 
 ## 工具
+
+0.2.0 源码提供 47 个工具。用 `tools/list` 可以核对当前运行的服务实际提供哪些工具。
 
 | 类别 | 工具 |
 |---|---|
@@ -992,12 +996,51 @@ mcpServers:
 | 工程 | `project_create`、`project_info`、`project_deps`、`project_build`、`project_clean`、`project_lint` |
 | 应用 | `app_run`、`app_install`、`app_uninstall`、`app_launch`、`app_stop`、`app_info` |
 | 界面 | `ui_tree`、`ui_screenshot`、`ui_action`、`ui_wait` |
+| 窗口与画面 | `window_list`、`window_wait`、`window_trace`、`frame_capture` |
+| 鼠标 | `mouse_drag`、`mouse_down`、`mouse_move`、`mouse_up` |
 | 诊断 | `log_read`、`crash_read`、`perf_snapshot` |
 | 测试 | `test_run` |
 | 文档 | `docs_search`、`docs_read` |
 | 多语言 | `i18n_check`、`i18n_screenshots` |
 
-构建等耗时较长的操作会返回 `jobId`，用 `job_status` 等待、查看结果或取消。
+构建、应用安装、模拟器管理、文件传输等操作超过等待时间时会返回 `jobId`，用 `job_status` 等待、查看结果或取消。取消尚未交付任务编号的请求会同时请求停止任务。已取得编号的任务请用 `job_status` 的 `cancel` 操作取消。每个服务最多同时运行 4 个后台任务。若工程或设备正由其他任务独占，请稍后重试。
+
+- `project_create` 的 `compatibleSdkVersion` 指定最低支持的系统版本。更换 SDK 后构建示例工程或生成的工程时，请核对工程根目录下 `build-profile.json5` 中的 `targetSdkVersion`。
+- `app_run` 和设备测试只自动安装能关联到本次构建的包。若产物有歧义，请清理并重新构建。仅在确认已有包正确时使用 `skipBuild=true`。`app_run` 转入后台后，可以用 `job_status` 的 `get` 操作取得启动截图。
+- `test_run` 的 `timeoutSeconds` 默认为 600 秒。本地测试从启动 `hvigor test` 开始计时，包含该命令的构建阶段。设备测试在构建和安装后计时，锁屏重试共用剩余时间。
+- `docs_read` 的 `nextOffset` 是相对整篇文档的字节偏移量。分页读取单个章节时，每次请求保留相同的 `heading` 并把 `nextOffset` 传给 `offset`。
+- `log_read` 和 `crash_read` 使用 `app` 限制应用范围。需要整机范围时省略 `app`。显式空字符串会被拒绝。
+- `i18n_screenshots` 默认保留已有图片，覆盖时需要 `overwrite=true`。无法确认恢复原始地区设置时会报告失败。`i18n_check` 在跳过文件、目录或缺少翻译对照所需的基础资源目录时返回 `scanComplete=false`，`truncated` 只表示问题列表是否截短。
+- `device_file` 拉取时，已有的本地目录是容器。将设备上的 `/data/local/tmp/media` 拉到已有的 `D:\demo\downloads` 目录，将生成 `D:\demo\downloads\media`。重试时仍传入同一个父目录。若传入刚创建的 `media` 目录，目标就会变成 `media\media`。即使指定 `overwrite=true` 也不会覆盖或合并已有的目标目录。
+- 传入应用名、控件 ID 等范围参数时请提供有效值。不要用空字符串表示省略。切换产品后，`app_run` 和设备测试按选定产品的实际包名操作。
+- MCP 请求使用 UTF-8。单条请求最多包含 65,536 个 JSON 值，每个对象最多 512 个成员，JSON 编码后的请求 ID 最多 4,096 字节。客户端关闭输入后应继续读取剩余响应。服务退出时有 15 秒用于排空响应和收尾。
+
+### 窗口、画面与鼠标操作
+
+窗口位置、尺寸和鼠标坐标均以鸿蒙设备的显示屏像素计。连接多台设备时，每次调用都要传入同一个 `device` 序列号。操作前先核对目标窗口，只采集已获授权的画面。
+
+| 工具 | 使用方法 |
+|---|---|
+| `window_list` | 可按 `app` 或 `windowId` 过滤。设置 `all=true` 可包含隐藏窗口和系统条目。每行返回位置、尺寸、显示屏 ID、层级、应用包名、进程 ID、可见性和焦点。 |
+| `window_wait` | 指定 `app` 或 `windowId`，将 `state` 设为 `visible`（默认）、`hidden` 或 `focused`。等待可见或聚焦时，可指定 `x`、`y`、`width`、`height` 和像素容差 `tolerance`。用 `stableSamples` 设置连续匹配次数。`timeoutMs` 默认为 5000，设为 0 时只查询一次。超时返回 `matched=false`。 |
+| `window_trace` | 按照与 `window_list` 相同的条件采样。某次采样的 `windows` 数组为空，表示当次没有符合条件的条目。部分系统只在拖动结束后更新窗口位置。 |
+| `frame_capture` | 将 `saveTo` 设为工程根目录或 `cacheRoot` 下的绝对目录，每次采集会新建子目录。默认 `source="device"` 将设备截图保存为 JPEG。`source="emulator"` 只采集所选本地 DevEco 模拟器可见、未最小化的客户区，包含工具栏，保存为 32 位 BMP。模拟器窗口与设备坐标可能有缩放和偏移。采集失败时不会改为截取 Windows 桌面。 |
+| `mouse_drag` | 连续按住左键，从 `x,y` 拖到 `toX,toY`。`durationMs` 可设为 100 至 10000 毫秒，默认 800 毫秒。 |
+| `mouse_down`、`mouse_move`、`mouse_up` | 按下和移动需要 `x,y`。按下和松开时可将 `button` 设为 `left`、`right` 或 `middle`。按下后务必松开同一按键。只有一个键按下时，`mouse_up` 可自动选择该键，同时按下多个键时必须指定 `button`。松开时可同时传入两个坐标，或使用本次会话中该设备最后记录的位置。 |
+
+每次鼠标调用都需要独占设备，设备忙时立即返回失败。手势执行失败或取消后，服务会尝试松开按键并清除已记录的位置。下次松开时请同时传入两个坐标。部分模拟器会在独立调用间丢失按住状态，连续拖动请用 `mouse_drag`。
+
+要同时记录窗口轨迹和拖动画面，可以在同一连接上依次单独发送下面三个调用。用 `window_list` 返回的 ID 替换示例值，在目标窗口标题栏上选取起点，并按实际环境调整终点和保存路径。保留两个采集任务返回的编号，拖动后用 `job_status` 分别读取结果。
+
+```json
+[
+  {"name":"window_trace","arguments":{"windowId":68,"durationMs":3000,"intervalMs":50,"waitSeconds":0}},
+  {"name":"frame_capture","arguments":{"saveTo":"E:\\HarmonyProjects\\captures","durationMs":3000,"waitSeconds":0}},
+  {"name":"mouse_drag","arguments":{"x":1950,"y":35,"toX":1400,"toY":535,"durationMs":820}}
+]
+```
+
+两种采集任务均支持 `durationMs`（50 至 30000）和 `intervalMs`（5 至 5000）。在同一台电脑上用 `startTickMs + tMs` 对齐时间，通过轨迹里的 `queryMs` 和 `manifest.json` 里的 `captureMs` 查看实际耗时。`missedIntervals` 估算错过的采样周期，不能用来计算屏幕掉帧数。轨迹上限为 500 个样本或约 500 kB。帧文件受 768 MiB 和 `maxFrames` 双重限制，默认 180 张，最多 600 张。
 
 ## 示例
 
@@ -1008,7 +1051,9 @@ mcpServers:
 - “运行 HelloHarmony 的设备测试。”
 - “HelloHarmony 有没有漏翻译的文字？”
 
-`Examples\Kairos` 是视频中的应用：支持拖拽的任务看板、专注时钟、统计图表和深色主题，界面为中文。
+`Examples\Kairos` 是视频中的应用，提供支持拖拽的任务看板、专注时钟、统计图表和深色主题。界面跟随系统语言，默认资源为中文，英文资源位于 `en_US` 目录。切换语言不会翻译已保存的任务标题和备注。
+
+要对比两种语言的界面，可以让助手在模拟器上运行 Kairos，再用 `i18n_screenshots` 分别截取 `zh_CN` 和 `en_US` 的界面。
 
 ## 安全
 
@@ -1020,8 +1065,8 @@ mcpServers:
 
 - 设置 `cacheRoot` 后，不会读取用户目录里的 `.ohpmrc`。私有仓库的设置请写在工程自己的 `.ohpmrc` 里。
 - 设备上的路径只能使用英文等 ASCII 字符，本机路径没有这个限制。
-- 未签名的应用只能装到模拟器。装到真机需要在工程里配置签名。
-- 应用首次启动几秒后，系统可能会问是否添加到桌面。这个窗口会盖住应用，可以用 `ui_action` 回答。
+- 示例工程和 `project_create` 生成的工程默认没有配置签名。未签名的安装包只能用于模拟器。要安装到真机，请先在 DevEco Studio 中为工程配置签名，再重新构建。
+- 应用首次启动几秒后，系统可能会问是否添加到桌面。这个窗口会盖住应用，可以用 `ui_action` 回答。即使刚刚卸载了另一个应用，它的桌面提示也可能仍在前台。设备测试找不到控件时，先用未限定 `app` 的 `ui_tree` 和 `window_list` 核对前台窗口及弹窗中的应用名，处理弹窗后再重试。
 - 第一次输入文字时，系统输入法可能会显示自己的条款。本服务不会替你接受任何条款。
 - `perf_snapshot` 只在画面变化时统计帧率。电脑模拟器不提供帧率，请在真机上测量。
 - 华为只在部分地区提供模拟器镜像。

@@ -198,36 +198,19 @@ bool ReadWholeFile(const String& path, size_t maximumBytes, String& content, uin
     return true;
 }
 
-bool WriteWholeFile(const String& path, const String& content, uint32_t& systemError) {
-    const String normalized = NormalizePath(path);
-    if (normalized.IsEmpty()) {
+bool CreateHeldFile(const String& path, const String& content, void*& handle, uint32_t& systemError) {
+    handle = nullptr;
+    const WideString native = ToApiPath(path);
+    if (native.IsEmpty()) {
         systemError = ERROR_INVALID_NAME;
         return false;
     }
-    static volatile long writeCounter = 0;
-    const long sequentialNumber = InterlockedIncrement(&writeCounter);
-    const String temporaryPath = normalized + String(".") + String::FromInteger(static_cast<int64_t>(_getpid()))
-        + String("-") + String::FromInteger(static_cast<int64_t>(sequentialNumber)) + String(".tmp");
-    const WideString apiPath = ToApiPath(normalized);
-    const WideString apiTemporaryPath = ToApiPath(temporaryPath);
-    if (apiPath.IsEmpty() || apiTemporaryPath.IsEmpty()) {
-        systemError = ERROR_INVALID_NAME;
-        return false;
-    }
-    SearchHandle fileHandle(false);
-    fileHandle.handle = CreateFileW(
-        apiTemporaryPath.Data(),
-        GENERIC_WRITE,
-        0,
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr);
-    if (!fileHandle.IsValid()) {
+    const HANDLE file = CreateFileW(native.Data(), GENERIC_WRITE | DELETE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
         systemError = static_cast<uint32_t>(GetLastError());
         return false;
     }
-    const HANDLE file = fileHandle.handle;
+    handle = file;
     uint32_t firstError = 0;
     const char* bytes = content.Data();
     const size_t totalBytes = content.Length();
@@ -252,6 +235,34 @@ bool WriteWholeFile(const String& path, const String& content, uint32_t& systemE
             firstError = static_cast<uint32_t>(GetLastError());
         }
     }
+    systemError = firstError;
+    return firstError == 0;
+}
+
+bool WriteWholeFile(const String& path, const String& content, uint32_t& systemError, bool overwrite) {
+    const String normalized = NormalizePath(path);
+    if (normalized.IsEmpty()) {
+        systemError = ERROR_INVALID_NAME;
+        return false;
+    }
+    static volatile long writeCounter = 0;
+    const long sequentialNumber = InterlockedIncrement(&writeCounter);
+    const String temporaryPath = normalized + String(".") + String::FromInteger(static_cast<int64_t>(_getpid()))
+        + String("-") + String::FromInteger(static_cast<int64_t>(sequentialNumber)) + String(".tmp");
+    const WideString apiPath = ToApiPath(normalized);
+    const WideString apiTemporaryPath = ToApiPath(temporaryPath);
+    if (apiPath.IsEmpty() || apiTemporaryPath.IsEmpty()) {
+        systemError = ERROR_INVALID_NAME;
+        return false;
+    }
+    SearchHandle fileHandle(false);
+    uint32_t firstError = 0;
+    void* held = nullptr;
+    if (!CreateHeldFile(temporaryPath, content, held, firstError) && held == nullptr) {
+        systemError = firstError;
+        return false;
+    }
+    fileHandle.handle = held;
     if (!fileHandle.CloseHandleAndReport()) {
         if (firstError == 0) {
             firstError = static_cast<uint32_t>(GetLastError());
@@ -259,7 +270,7 @@ bool WriteWholeFile(const String& path, const String& content, uint32_t& systemE
     }
     if (firstError == 0) {
         if (!MoveFileExW(apiTemporaryPath.Data(), apiPath.Data(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                         (overwrite ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) {
             firstError = static_cast<uint32_t>(GetLastError());
         }
     }
@@ -384,14 +395,14 @@ bool CopyWholeFile(const String& source, const String& target, uint32_t& systemE
     return true;
 }
 
-bool MovePath(const String& source, const String& target, uint32_t& systemError) {
+bool MovePath(const String& source, const String& target, uint32_t& systemError, bool overwrite) {
     const WideString apiSource = ToApiPath(source);
     const WideString apiTarget = ToApiPath(target);
     if (apiSource.IsEmpty() || apiTarget.IsEmpty()) {
         systemError = ERROR_INVALID_NAME;
         return false;
     }
-    if (!MoveFileExW(apiSource.Data(), apiTarget.Data(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!MoveFileExW(apiSource.Data(), apiTarget.Data(), (overwrite ? MOVEFILE_REPLACE_EXISTING : 0) | MOVEFILE_WRITE_THROUGH)) {
         systemError = static_cast<uint32_t>(GetLastError());
         return false;
     }

@@ -1,20 +1,23 @@
 @ComponentV2
 export struct StatCard {
-  @Require @Param caption: string;
+  @Require @Param caption: ResourceStr;
   @Require @Param amount: string;
-  @Param unit: string = '';
-  @Param hint: string = '';
+  @Param unit: ResourceStr = '';
+  @Param hint: ResourceStr = '';
   @Param accent: ResourceColor = $r('app.color.brand');
 
-  private hintText(): string {
+  private hintText(): ResourceStr {
     return this.hint === '' ? ' ' : this.hint;
   }
 
   build() {
     Column({ space: 8 }) {
       Row({ space: 8 }) {
-        Circle({ width: 8, height: 8 })
-          .fill(this.accent)
+        Row() {}
+          .width(8)
+          .height(8)
+          .borderRadius(4)
+          .backgroundColor(this.accent)
         Text(this.caption)
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))

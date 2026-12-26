@@ -4,6 +4,9 @@
 #include "Core/Json5.h"
 #include "Core/Path.h"
 #include "Core/Process.h"
+#include "Core/WideString.h"
+
+#include <windows.h>
 
 namespace HarmonyMcp {
 
@@ -12,6 +15,10 @@ namespace {
 constexpr size_t maximumProjectFileBytes = 4 * 1024 * 1024;
 
 bool ReadProjectFile(const String& path, JsonValue& value, String& problem) {
+    if (!SamePath(ResolveRealPath(path), path)) {
+        problem = String("The project file was redirected or could not be verified: ") + path;
+        return false;
+    }
     String content;
     uint32_t systemError = 0;
     if (!ReadWholeFile(path, maximumProjectFileBytes, content, systemError)) {
@@ -83,8 +90,21 @@ void AppendNames(const JsonValue& array, Array<String>& target) {
 
 bool LoadModuleOptions(ProjectModule& projectModule, String& problem) {
     const String moduleFile = JoinPath(projectModule.path, String("src\\main\\module.json5"));
-    if (!FileExists(moduleFile)) {
-        return true;
+    const WideString native(ExtendedPath(moduleFile));
+    const DWORD attributes = GetFileAttributesW(native.Data());
+    if (attributes == INVALID_FILE_ATTRIBUTES) {
+        const DWORD error = GetLastError();
+        // Some legacy projects have no module.json5. Never treat an unreadable
+        // or redirected descriptor as a legacy module with an unknown type.
+        if ((error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) && SamePath(ResolveRealPath(moduleFile), moduleFile)) {
+            return true;
+        }
+        problem = String("Cannot inspect ") + moduleFile + ": " + DescribeSystemError(error);
+        return false;
+    }
+    if ((attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) {
+        problem = String("Expected a regular module descriptor: ") + moduleFile;
+        return false;
     }
     JsonValue moduleRoot;
     if (!ReadProjectFile(moduleFile, moduleRoot, problem)) {
@@ -92,6 +112,16 @@ bool LoadModuleOptions(ProjectModule& projectModule, String& problem) {
     }
     const JsonValue& moduleBlock = ChildOf(moduleRoot, "module");
     projectModule.type = ChildOf(moduleBlock, "type").AsText();
+    if (projectModule.type != "entry" && projectModule.type != "feature" &&
+        projectModule.type != "shared" && projectModule.type != "har") {
+        problem = String("Missing or invalid module.type in ") + moduleFile;
+        return false;
+    }
+    if (moduleBlock.Find("deliveryWithInstall") != nullptr && moduleBlock.Find("deliveryWithInstall")->Kind() != JsonKind::Boolean) {
+        problem = String("Invalid module.deliveryWithInstall in ") + moduleFile;
+        return false;
+    }
+    projectModule.deliveryWithInstall = moduleBlock.GetBoolean("deliveryWithInstall");
     projectModule.mainAbility = ChildOf(moduleBlock, "mainElement").AsText();
     AppendTexts(ChildOf(moduleBlock, "deviceTypes"), projectModule.deviceTypes);
     AppendNames(ChildOf(moduleBlock, "abilities"), projectModule.abilities);
@@ -116,49 +146,120 @@ bool LoadModuleBuildOptions(ProjectModule& projectModule, String& problem) {
     return true;
 }
 
-// Collects artifacts of one kind, in the order the directory lists them.
-void CollectArtifacts(
-    const String& directory,
-    const String& kind,
-    const String& moduleName,
-    Array<BuildArtifact>& artifacts) {
-    if (!DirectoryExists(directory)) {
-        return;
+// A missing output tree is normal before a first build. A failed enumeration
+// cannot be treated as an empty baseline for detecting newly produced packages.
+bool CollectArtifacts(const String& root, const String& directory, const String& moduleName, const String& target,
+                      bool nestedHar, Array<BuildArtifact>& artifacts, String& problem) {
+    if (NormalizePath(directory) != directory || !IsPathInside(directory, root) || !SamePath(ResolveRealPath(directory), directory)) {
+        problem = String("Cannot verify the build output directory: ") + directory;
+        return false;
+    }
+    String current = directory;
+    for (;;) {
+        const WideString native(ExtendedPath(current));
+        const DWORD attributes = GetFileAttributesW(native.Data());
+        if (attributes != INVALID_FILE_ATTRIBUTES) {
+            if ((attributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != FILE_ATTRIBUTE_DIRECTORY) {
+                problem = String("Expected a regular build directory: ") + current;
+                return false;
+            }
+            if (current != directory) {
+                return true;
+            }
+            break;
+        }
+        const DWORD error = GetLastError();
+        if ((error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) || SamePath(current, root)) {
+            problem = String("Cannot inspect ") + current + ": " + DescribeSystemError(error);
+            return false;
+        }
+        current = ParentOf(current);
     }
     Array<DirectoryEntry> entries;
     uint32_t systemError = 0;
     if (!ListDirectory(directory, entries, systemError)) {
-        return;
+        problem = String("Cannot list ") + directory + ": " + DescribeSystemError(systemError);
+        return false;
     }
-    const String wantedExtension = String(".") + kind;
     for (size_t i = 0; i < entries.Count(); ++i) {
         const DirectoryEntry& entry = entries[i];
         if (entry.isDirectory) {
             continue;
         }
         const String extension = ExtensionOf(entry.name).ToLower();
-        if (extension != wantedExtension) {
+        const String kind = extension.Substring(1);
+        const bool moduleOutput = kind == "har" || (!nestedHar && (kind == "hap" || kind == "hsp"));
+        if (moduleName.IsEmpty() ? kind != "app" : !moduleOutput) {
             continue;
         }
         BuildArtifact artifact;
         artifact.path = JoinPath(directory, entry.name);
+        if (entry.isLink || !InspectArtifact(artifact, problem)) {
+            problem = String("Cannot verify the build output file: ") + artifact.path;
+            return false;
+        }
         artifact.kind = kind;
         artifact.module = moduleName;
-        artifact.byteCount = entry.byteCount;
-        artifact.modifiedTime = entry.modifiedTime;
+        artifact.target = target;
         const String lowerName = entry.name.ToLower();
         artifact.isSigned = lowerName.EndsWith(String("-signed") + extension);
         artifacts.Push(Move(artifact));
     }
+    return true;
 }
 
 bool IsPlainDirectoryName(const String& name) {
-    if (name.IsEmpty() || name == String(".") || name == String("..")) {
+    if (name.IsEmpty() || name != name.Trim() || name.EndsWith(".")) {
         return false;
     }
     if (name.IndexOf(String("\\")) != String::notFound || name.IndexOf(String("/")) != String::notFound
         || name.IndexOf(String(":")) != String::notFound) {
         return false;
+    }
+    return true;
+}
+
+bool LoadTargets(const JsonValue& item, ProjectModule& module, String& problem) {
+    const JsonValue* targets = item.Find("targets");
+    if (targets == nullptr) {
+        return true;
+    }
+    if (!targets->IsArray()) {
+        problem = String("Expected an array of targets for module ") + module.name;
+        return false;
+    }
+    for (size_t i = 0; i < targets->Count(); ++i) {
+        const JsonValue& target = targets->ItemAt(i);
+        const String name = target.GetText("name");
+        if (!IsPlainDirectoryName(name)) {
+            problem = String("Invalid target name for module ") + module.name;
+            return false;
+        }
+        for (const String& previous : module.targets) {
+            if (previous == name) {
+                problem = String("Duplicate target name for module ") + module.name + ": " + name;
+                return false;
+            }
+        }
+        module.targets.Push(name);
+        const JsonValue* products = target.Find("applyToProducts");
+        if (products == nullptr) {
+            continue;
+        }
+        TargetProducts mapping;
+        mapping.target = name;
+        AppendTexts(*products, mapping.products);
+        if (!products->IsArray() || products->Count() != mapping.products.Count()) {
+            problem = String("Invalid applyToProducts for module ") + module.name;
+            return false;
+        }
+        for (const String& product : mapping.products) {
+            if (!IsPlainDirectoryName(product)) {
+                problem = String("Invalid product name for module ") + module.name;
+                return false;
+            }
+        }
+        module.targetProducts.Push(Move(mapping));
     }
     return true;
 }
@@ -205,6 +306,10 @@ bool LoadProject(const String& directory, ProjectModel& project, String& problem
     project = ProjectModel();
     problem.Clear();
     project.directory = NormalizePath(directory);
+    if (project.directory.IsEmpty() || !SamePath(ResolveRealPath(project.directory), project.directory)) {
+        problem = String("The project directory was redirected or could not be verified: ") + directory;
+        return false;
+    }
     const String profilePath = JoinPath(project.directory, String("build-profile.json5"));
     if (!FileExists(profilePath)) {
         problem = String("No HarmonyOS project was found in ") + directory
@@ -221,7 +326,7 @@ bool LoadProject(const String& directory, ProjectModel& project, String& problem
         problem = profilePath + String(" has no list of modules; choose the project directory, not a module directory.");
         return false;
     }
-    AppendNames(ChildOf(root, "signingConfigs"), project.signingConfigs);
+    AppendNames(ChildOf(app, "signingConfigs"), project.signingConfigs);
     const JsonValue& products = ChildOf(app, "products");
     if (products.IsArray()) {
         for (size_t i = 0; i < products.Count(); ++i) {
@@ -231,6 +336,19 @@ bool LoadProject(const String& directory, ProjectModel& project, String& problem
             }
             ProjectProduct product;
             product.name = ChildOf(item, "name").AsText();
+            if (item.Find("bundleName") != nullptr) {
+                product.bundleName = item.GetText("bundleName");
+                if (product.bundleName.Trim().IsEmpty()) {
+                    problem = String("Invalid bundle name in product ") + product.name;
+                    return false;
+                }
+            }
+            for (const auto& previous : project.products) {
+                if (previous.name == product.name) {
+                    problem = String("Duplicate product name in build-profile.json5: ") + product.name;
+                    return false;
+                }
+            }
             product.signingConfig = ChildOf(item, "signingConfig").AsText();
             product.compatibleSdkVersion = TextOrNumber(ChildOf(item, "compatibleSdkVersion"));
             product.targetSdkVersion = TextOrNumber(ChildOf(item, "targetSdkVersion"));
@@ -265,13 +383,15 @@ bool LoadProject(const String& directory, ProjectModel& project, String& problem
 
     for (size_t i = 0; i < modules.Count(); ++i) {
         const JsonValue& item = modules.ItemAt(i);
-        if (!item.IsObject()) {
-            continue;
-        }
         const String name = ChildOf(item, "name").AsText();
         const String sourcePath = ChildOf(item, "srcPath").AsText();
-        if (name.IsEmpty() || sourcePath.IsEmpty()) {
-            continue;
+        if (!item.IsObject() || name.Trim().IsEmpty() || sourcePath.Trim().IsEmpty()) {
+            problem = String::Format("Invalid modules[%zu] in build-profile.json5: expected a non-empty name and srcPath.", i);
+            return false;
+        }
+        if (FindModule(project, name) != nullptr) {
+            problem = String("Duplicate module name in build-profile.json5: ") + name;
+            return false;
         }
         ProjectModule projectModule;
         projectModule.name = name;
@@ -280,8 +400,16 @@ bool LoadProject(const String& directory, ProjectModel& project, String& problem
             problem = String("The module ") + name + String(" is outside of the project directory.");
             return false;
         }
-        AppendNames(ChildOf(item, "targets"), projectModule.targets);
-        if (!LoadModuleOptions(projectModule, problem) || !LoadModuleBuildOptions(projectModule, problem)) {
+        // Missing declared modules are reported by i18n_check. A redirected module must
+        // never be opened, even when its destination is another configured project.
+        const String realModule = ResolveRealPath(projectModule.path);
+        if (!IsPathInside(realModule, project.directory) || !SamePath(realModule, projectModule.path)) {
+            problem = String("The module ") + name + " was redirected or is outside of the project directory.";
+            return false;
+        }
+        projectModule.path = realModule;
+        if (!LoadTargets(item, projectModule, problem) || !LoadModuleOptions(projectModule, problem) ||
+            !LoadModuleBuildOptions(projectModule, problem)) {
             return false;
         }
         project.modules.Push(Move(projectModule));
@@ -298,12 +426,92 @@ const ProjectModule* FindModule(const ProjectModel& project, const String& name)
     return nullptr;
 }
 
-Array<BuildArtifact> FindBuildArtifacts(const ProjectModel& project, const String& productName) {
+String ProductBundleName(const ProjectModel& project, const String& productName) {
+    const String wanted = productName.IsEmpty() ? String("default") : productName;
+    for (const auto& product : project.products) {
+        if (product.name == wanted) {
+            return product.bundleName.IsEmpty() ? project.bundleName : product.bundleName;
+        }
+    }
+    return project.products.IsEmpty() ? project.bundleName : String();
+}
+
+bool TargetsProduct(const ProjectModule& module, const String& target, const String& product) {
+    if (module.type == "har" || target == "ohosTest") {
+        return true;
+    }
+    const String wanted = product.IsEmpty() ? String("default") : product;
+    for (const TargetProducts& mapping : module.targetProducts) {
+        if (mapping.target == target) {
+            for (const String& name : mapping.products) {
+                if (name == wanted) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+    // Hvigor's ordinary HAP targets default to applyToProducts: ["default"].
+    // Projects with no declared targets keep their implicit target.
+    return module.targets.IsEmpty() || wanted == "default";
+}
+
+bool InspectArtifact(BuildArtifact& artifact, String& problem, void** retained) {
+    if (retained != nullptr) {
+        *retained = nullptr;
+    }
+    const String& path = artifact.path;
+    const WideString native(ExtendedPath(path));
+    const DWORD access = retained == nullptr ? FILE_READ_ATTRIBUTES : GENERIC_READ;
+    const DWORD share = retained == nullptr ? FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE : FILE_SHARE_READ;
+    const HANDLE file = CreateFileW(native.Data(), access, share, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        problem = String("Cannot open the selected package: ") + path;
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION info = {};
+    FILE_BASIC_INFO times = {};
+    const WideString expected(path.StartsWith("\\\\") ? String("\\\\?\\UNC\\") + path.Substring(2) : String("\\\\?\\") + path);
+    Array<wchar_t> actual;
+    actual.Reserve(expected.Length() + 1);
+    const DWORD length = GetFinalPathNameByHandleW(file, actual.Data(), static_cast<DWORD>(expected.Length() + 1),
+                                                  FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (length == 0 || length != expected.Length() || CompareStringOrdinal(actual.Data(), -1, expected.Data(), -1, TRUE) != CSTR_EQUAL ||
+        !GetFileInformationByHandle(file, &info) || !GetFileInformationByHandleEx(file, FileBasicInfo, &times, sizeof(times)) ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 ||
+        (retained != nullptr && info.nNumberOfLinks != 1)) {
+        CloseHandle(file);
+        problem = String("Cannot verify the selected package: ") + path;
+        return false;
+    }
+    artifact.volumeSerial = info.dwVolumeSerialNumber;
+    artifact.fileIndex = (static_cast<uint64_t>(info.nFileIndexHigh) << 32) | info.nFileIndexLow;
+    artifact.changeTime = static_cast<uint64_t>(times.ChangeTime.QuadPart);
+    artifact.modifiedTime = static_cast<uint64_t>(times.LastWriteTime.QuadPart);
+    artifact.byteCount = (static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+    if (retained == nullptr) {
+        CloseHandle(file);
+    } else {
+        *retained = file;
+    }
+    return true;
+}
+
+bool SameArtifact(const BuildArtifact& first, const BuildArtifact& second) {
+    return first.volumeSerial == second.volumeSerial && first.fileIndex == second.fileIndex &&
+        first.changeTime == second.changeTime && first.modifiedTime == second.modifiedTime &&
+        first.byteCount == second.byteCount && SamePath(first.path, second.path);
+}
+
+bool FindBuildArtifacts(const ProjectModel& project, const String& productName, Array<BuildArtifact>& artifacts, String& problem) {
+    artifacts.Clear();
+    problem.Clear();
     const String product = productName.IsEmpty() ? String("default") : productName;
     if (!IsPlainDirectoryName(product)) {
-        return Array<BuildArtifact>();
+        problem = String("Invalid product directory name: ") + product;
+        return false;
     }
-    Array<BuildArtifact> artifacts;
+    Array<BuildArtifact> found;
     for (size_t i = 0; i < project.modules.Count(); ++i) {
         const ProjectModule& projectModule = project.modules[i];
         Array<String> targetNames;
@@ -315,24 +523,39 @@ Array<BuildArtifact> FindBuildArtifacts(const ProjectModel& project, const Strin
             }
         }
         for (size_t j = 0; j < targetNames.Count(); ++j) {
-            if (!IsPlainDirectoryName(targetNames[j])) {
+            const String& target = targetNames[j];
+            if (!IsPlainDirectoryName(target)) {
+                problem = String("Invalid target directory name: ") + target;
+                return false;
+            }
+            if (target != "ohosTest" && !TargetsProduct(projectModule, target, product)) {
                 continue;
             }
-            const size_t moduleStart = artifacts.Count();
+            const size_t moduleStart = found.Count();
             const String outputDirectory = JoinPath(
                 JoinPath(JoinPath(JoinPath(projectModule.path, String("build")), product), String("outputs")),
                 targetNames[j]);
-            CollectArtifacts(outputDirectory, String("hap"), projectModule.name, artifacts);
-            CollectArtifacts(outputDirectory, String("hsp"), projectModule.name, artifacts);
-            CollectArtifacts(outputDirectory, String("har"), projectModule.name, artifacts);
-            CollectArtifacts(JoinPath(outputDirectory, String("outputs")), String("har"), projectModule.name, artifacts);
-            SortSignedFirst(artifacts, moduleStart, artifacts.Count());
+            if (!CollectArtifacts(project.directory, outputDirectory, projectModule.name, target, false, found, problem) ||
+                !CollectArtifacts(project.directory, JoinPath(outputDirectory, "outputs"), projectModule.name, target, true, found, problem)) {
+                return false;
+            }
+            SortSignedFirst(found, moduleStart, found.Count());
         }
     }
     const String appDirectory = JoinPath(JoinPath(JoinPath(project.directory, String("build")), String("outputs")), product);
-    const size_t appStart = artifacts.Count();
-    CollectArtifacts(appDirectory, String("app"), String(), artifacts);
-    SortSignedFirst(artifacts, appStart, artifacts.Count());
+    const size_t appStart = found.Count();
+    if (!CollectArtifacts(project.directory, appDirectory, String(), String(), false, found, problem)) {
+        return false;
+    }
+    SortSignedFirst(found, appStart, found.Count());
+    artifacts = Move(found);
+    return true;
+}
+
+Array<BuildArtifact> FindBuildArtifacts(const ProjectModel& project, const String& productName) {
+    Array<BuildArtifact> artifacts;
+    String problem;
+    (void)FindBuildArtifacts(project, productName, artifacts, problem);
     return artifacts;
 }
 
@@ -351,6 +574,7 @@ JsonValue ProjectToJson(const ProjectModel& project) {
         const ProjectProduct& product = project.products[i];
         JsonValue item = JsonValue::NewObject();
         item.SetText(String("name"), product.name);
+        PushJsonText(item, "bundleName", product.bundleName);
         PushJsonText(item, "signingConfig", product.signingConfig);
         PushJsonText(item, "compatibleSdkVersion", product.compatibleSdkVersion);
         PushJsonText(item, "targetSdkVersion", product.targetSdkVersion);

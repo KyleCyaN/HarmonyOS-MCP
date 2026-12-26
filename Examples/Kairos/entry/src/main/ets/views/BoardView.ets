@@ -1,20 +1,11 @@
+import { LengthMetrics } from '@kit.ArkUI';
 import { AppStore } from '../model/AppStore';
-import { STATUS_NAMES, TaskItem, TaskStatus } from '../model/Models';
+import { Priority, STATUS_NAMES, TaskItem, TaskStatus } from '../model/Models';
 import { filterTasks } from '../model/TaskLogic';
 import { TaskCard } from '../components/TaskCard';
 import { TaskEditor } from '../components/TaskEditor';
 
-interface FilterOption {
-  label: string;
-  value: number;
-}
-
-const FILTER_OPTIONS: FilterOption[] = [
-  { label: '全部', value: -1 },
-  { label: '高', value: 2 },
-  { label: '中', value: 1 },
-  { label: '低', value: 0 }
-];
+const FILTER_OPTIONS: number[] = [-1, Priority.High, Priority.Medium, Priority.Low];
 
 @ComponentV2
 export struct BoardView {
@@ -33,7 +24,8 @@ export struct BoardView {
   }
 
   tasksOf(status: TaskStatus): TaskItem[] {
-    return filterTasks(this.store.tasks, status, this.keyword, this.priorityFilter);
+    return filterTasks(this.store.tasks, status, this.keyword, this.priorityFilter,
+      (tag: string): string => this.store.tagName(tag));
   }
 
   private filterId(value: number): string {
@@ -67,11 +59,11 @@ export struct BoardView {
   }
 
   @Builder
-  filterChip(label: string, value: number) {
-    Text(label)
+  filterChip(value: number) {
+    Text(value === -1 ? $r('app.string.board_filter_all') : this.store.priorityName(value))
       .fontSize(13)
       .height(32)
-      .padding({ left: 16, right: 16 })
+      .padding({ start: LengthMetrics.vp(16), end: LengthMetrics.vp(16) })
       .borderRadius(16)
       .textAlign(TextAlign.Center)
       .backgroundColor(this.priorityFilter === value ? $r('app.color.brand') : $r('app.color.bg_card'))
@@ -83,18 +75,18 @@ export struct BoardView {
   @Builder
   filterChips() {
     Row({ space: 8 }) {
-      ForEach(FILTER_OPTIONS, (option: FilterOption) => {
-        this.filterChip(option.label, option.value);
-      }, (option: FilterOption) => `${option.value}-${this.priorityFilter === option.value}`)
+      ForEach(FILTER_OPTIONS, (value: number) => {
+        this.filterChip(value);
+      }, (value: number) => `${value}-${this.priorityFilter === value}`)
     }
   }
 
   @Builder
-  statusChip(label: string, index: number) {
-    Text(label)
+  statusChip(index: number) {
+    Text(this.store.statusName(index))
       .fontSize(13)
       .height(32)
-      .padding({ left: 16, right: 16 })
+      .padding({ start: LengthMetrics.vp(16), end: LengthMetrics.vp(16) })
       .borderRadius(16)
       .textAlign(TextAlign.Center)
       .backgroundColor(this.column === index ? $r('app.color.brand') : $r('app.color.bg_card'))
@@ -107,23 +99,23 @@ export struct BoardView {
   columnView(status: TaskStatus) {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        Text(STATUS_NAMES[status])
+        Text(this.store.statusName(status))
           .fontSize(15)
           .fontWeight(FontWeight.Medium)
           .fontColor($r('app.color.text_primary'))
         Text(this.tasksOf(status).length.toString())
           .fontSize(12)
           .fontColor($r('app.color.text_secondary'))
-          .padding({ left: 8, right: 8 })
+          .padding({ start: LengthMetrics.vp(8), end: LengthMetrics.vp(8) })
           .borderRadius(8)
           .backgroundColor($r('app.color.bg_card'))
           .id(`board_count_${status}`)
       }
       .width('100%')
-      .padding({ left: 4, right: 4 })
+      .padding({ start: LengthMetrics.vp(4), end: LengthMetrics.vp(4) })
 
       if (this.tasksOf(status).length === 0) {
-        Text('拖动任务到这里')
+        Text($r('app.string.board_drop_hint'))
           .fontSize(13)
           .fontColor($r('app.color.text_secondary'))
           .width('100%')
@@ -191,8 +183,8 @@ export struct BoardView {
   narrowColumns() {
     Column({ space: 12 }) {
       Row({ space: 8 }) {
-        ForEach(STATUS_NAMES, (label: string, index: number) => {
-          this.statusChip(label, index);
+        ForEach(STATUS_NAMES, (_label: string, index: number) => {
+          this.statusChip(index);
         }, (label: string, index: number) => `${label}-${this.column === index}`)
       }
 
@@ -219,15 +211,27 @@ export struct BoardView {
     })
   }
 
+  @Builder
+  searchField() {
+    Search({ value: this.keyword, placeholder: $r('app.string.board_search_hint') })
+      .id('board_search')
+      .height(40)
+      .width('100%')
+      .backgroundColor($r('app.color.bg_card'))
+      .onChange((value: string) => {
+        this.keyword = value;
+      })
+  }
+
   build() {
     Column({ space: 16 }) {
       Row() {
-        Text('任务看板')
+        Text($r('app.string.board_title'))
           .fontSize(26)
           .fontWeight(FontWeight.Bold)
           .fontColor($r('app.color.text_primary'))
         Blank()
-        Button('新建任务')
+        Button($r('app.string.core_task_new'))
           .id('add_task')
           .height(38)
           .backgroundColor($r('app.color.brand'))
@@ -239,30 +243,17 @@ export struct BoardView {
       if (this.wide) {
         Row({ space: 12 }) {
           Column() {
-            Search({ value: this.keyword, placeholder: '搜索标题、备注或标签' })
-              .id('board_search')
-              .height(40)
-              .width('100%')
-              .backgroundColor($r('app.color.bg_card'))
-              .onChange((value: string) => {
-                this.keyword = value;
-              })
+            this.searchField()
           }
-          .width(280)
+          .layoutWeight(1)
+          .constraintSize({ maxWidth: 280 })
 
           this.filterChips()
         }
         .width('100%')
       } else {
         Column({ space: 12 }) {
-          Search({ value: this.keyword, placeholder: '搜索标题、备注或标签' })
-            .id('board_search')
-            .height(40)
-            .width('100%')
-            .backgroundColor($r('app.color.bg_card'))
-            .onChange((value: string) => {
-              this.keyword = value;
-            })
+          this.searchField()
 
           this.filterChips()
         }

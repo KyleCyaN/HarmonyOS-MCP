@@ -17,6 +17,14 @@ namespace {
 constexpr ULONGLONG bootTimeoutMilliseconds = 300000;
 constexpr uint32_t bootPollMilliseconds = 2000;
 
+uint32_t TimeLeft(uint64_t deadline, uint32_t limit) {
+    const uint64_t now = GetTickCount64();
+    if (now >= deadline) {
+        return 0;
+    }
+    return deadline - now > limit ? limit : static_cast<uint32_t>(deadline - now);
+}
+
 const char* const startSchemaText =
     "{\"type\":\"object\",\"properties\":{"
     "\"name\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Name of the emulator from emulator_list.\"},"
@@ -53,12 +61,12 @@ const char* const simulateSchemaText =
 bool IsPortFree(int64_t port) {
     WSADATA startupData;
     if (WSAStartup(MAKEWORD(2, 2), &startupData) != 0) {
-        return true;
+        return false;
     }
     const SOCKET testSocket = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (testSocket == INVALID_SOCKET) {
         WSACleanup();
-        return true;
+        return false;
     }
     const BOOL exclusive = TRUE;
     (void)setsockopt(testSocket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
@@ -96,29 +104,49 @@ int64_t ChoosePort(const Array<DeviceEntry>& devices) {
 
 class BootTask : public JobTask {
 public:
-    BootTask(const Configuration& usedConfiguration, const String& emulatorName, const String& deviceSerial)
-        : configuration(usedConfiguration), name(emulatorName), serial(deviceSerial) {
+    BootTask(const Configuration& usedConfiguration, const EmulatorStartRequest& options, const String& deviceSerial, PortOwnerFunction lookup)
+        : configuration(usedConfiguration), request(options), serial(deviceSerial), findOwner(lookup) {
     }
 
     bool Run(const Event& cancellation, JobProgress& progress, JsonValue& result) override {
         result = JsonValue::NewObject();
-        result.SetText(String("name"), name);
-        result.SetText(String("device"), serial);
+        result.SetText("name", request.name);
+        result.SetText("device", serial);
+        String problem;
+        SystemLock instance(EmulatorLockName(request.name));
+        if (instance.Lock(0, &cancellation) != LockOutcome::Locked) {
+            result.SetText("problem", "Cannot reserve the emulator. Check running jobs.");
+            return false;
+        }
+        progress.Report("Starting emulator");
+        if (!IsPortFree(request.hdcPort)) {
+            result.SetText("problem", "The requested hdc port is already in use.");
+            return false;
+        }
+        if (!EmulatorClient(configuration, &cancellation).Start(request, problem)) {
+            result.SetText("problem", problem);
+            return false;
+        }
         HdcClient client(configuration, &cancellation);
         progress.Report(String("Waiting for the device"));
 
-        const ULONGLONG startTime = GetTickCount64();
+        const uint64_t deadline = GetTickCount64() + bootTimeoutMilliseconds;
+        LocalDeviceIdentity identity;
         for (;;) {
-            if (IsDeviceReady(client, progress, result)) {
+            if (IsDeviceReady(client, progress, result, identity, deadline)) {
                 return true;
             }
-            if (GetTickCount64() - startTime > bootTimeoutMilliseconds) {
+            if (result.Find("problem") != nullptr) {
+                return false;
+            }
+            const uint32_t pause = TimeLeft(deadline, bootPollMilliseconds);
+            if (!pause) {
                 result.SetText(String("problem"),
                                String("The emulator was started but its system was not ready after 300 seconds. "
                                       "Look at its window or start it with coldBoot=true."));
                 return false;
             }
-            if (!PauseFor(&cancellation, bootPollMilliseconds)) {
+            if (!PauseFor(&cancellation, pause)) {
                 result.SetText(String("problem"),
                                String("The operation was cancelled. The emulator may still be running; stop it with emulator_stop."));
                 return false;
@@ -127,20 +155,37 @@ public:
     }
 
 private:
-    bool IsDeviceReady(const HdcClient& client, JobProgress& progress, JsonValue& result) const {
+    bool IsDeviceReady(const HdcClient& client, JobProgress& progress, JsonValue& result,
+                       LocalDeviceIdentity& identity, uint64_t deadline) const {
         Array<DeviceEntry> devices;
         String problem;
         // A failed listing counts as "device not found yet".
-        if (!client.ListDevices(devices, problem)) {
+        const uint32_t listTimeout = TimeLeft(deadline, 15000);
+        if (!listTimeout || !client.ListDevices(devices, problem, listTimeout)) {
             return false;
         }
         for (size_t i = 0; i < devices.Count(); ++i) {
             if (devices[i].serial != serial || devices[i].state != String("Connected")) {
                 continue;
             }
+            int64_t pid = 0;
+            if (!IsDeviceOfEmulator(findOwner, serial, request.name, configuration.EmulatorPath(), configuration.emulatorInstancePath, &pid) ||
+                (!identity.ProcessId() && !identity.Capture(serial, problem, findOwner)) ||
+                identity.ProcessId() != pid || !identity.Verify(problem)) {
+                result.SetText("problem", "Cannot verify that the connected device belongs to the requested emulator.");
+                return false;
+            }
             progress.Report(String("Waiting for the system"));
-            const HdcOutcome outcome = client.Shell(serial, String("param get bootevent.boot.completed"), 10000);
-            if (outcome.succeeded && outcome.output.Trim() == String("true")) {
+            const uint32_t timeout = TimeLeft(deadline, 10000);
+            if (!timeout) {
+                return false;
+            }
+            const HdcOutcome outcome = client.Shell(serial, String("param get bootevent.boot.completed"), timeout);
+            if (!identity.Verify(problem)) {
+                result.SetText("problem", problem);
+                return false;
+            }
+            if (GetTickCount64() <= deadline && outcome.succeeded && outcome.output.Trim() == String("true")) {
                 result.SetBoolean(String("ready"), true);
                 return true;
             }
@@ -150,8 +195,9 @@ private:
     }
 
     const Configuration& configuration;
-    String name;
+    EmulatorStartRequest request;
     String serial;
+    PortOwnerFunction findOwner;
 };
 
 bool RequireParameter(const JsonValue& arguments, const String& action, const char* parameter, String& problem) {
@@ -375,7 +421,9 @@ bool BuildSimulation(const JsonValue& arguments, Array<String>& simulation, Stri
 }
 
 class EmulatorStartTool : public Tool {
+    PortOwnerFunction findOwner;
 public:
+    explicit EmulatorStartTool(PortOwnerFunction lookup) : findOwner(lookup) {}
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "emulator_start", "Start an emulator",
@@ -411,19 +459,100 @@ public:
                 return ToolResult::Failure(String("No free port was found for the emulator."));
             }
         }
-        const EmulatorClient client(*context.configuration, context.cancellation);
-        if (!client.Start(request, problem)) {
-            return ToolResult::Failure(problem);
-        }
         const String serial = String::Format("127.0.0.1:%d", static_cast<int>(request.hdcPort));
         return StartJob(context, String("Start emulator ") + name,
-                        OwnedPointer<JobTask>(new BootTask(*context.configuration, name, serial)),
-                        arguments.GetInteger(String("waitSeconds"), 40));
+                        OwnedPointer<JobTask>(new BootTask(*context.configuration, request, serial, findOwner)),
+                        arguments.GetInteger(String("waitSeconds"), 40), String(), serial);
     }
 };
 
+// A device can disappear from HDC while another job still holds its serial lock.
+// In that case the running instance's details provide a candidate, never proof of ownership.
+bool FindControlTarget(const ToolContext& context, const String& name, PortOwnerFunction findOwner,
+                       EmulatorControlTarget& target, String& problem, uint64_t deadline) {
+    const Configuration& configuration = *context.configuration;
+    Array<DeviceEntry> devices;
+    String hdcProblem;
+    const uint32_t hdcTimeout = TimeLeft(deadline, 5000);
+    if (hdcTimeout && HdcClient(configuration, context.cancellation).ListDevices(devices, hdcProblem, hdcTimeout)) {
+        for (const DeviceEntry& device : devices) {
+            if (IsDeviceOfEmulator(findOwner, device.serial, name, configuration.EmulatorPath(),
+                                   configuration.emulatorInstancePath, &target.pid)) {
+                if (!target.serial.IsEmpty()) {
+                    problem = "Multiple devices match the emulator. Check the running instances.";
+                    return false;
+                }
+                target.serial = device.serial;
+            }
+        }
+        if (!target.serial.IsEmpty()) {
+            return true;
+        }
+    }
+    Array<EmulatorInstance> instances;
+    if (!EmulatorClient(configuration, context.cancellation).ListInstances(instances, problem, TimeLeft(deadline, 30000))) {
+        return false;
+    }
+    for (const EmulatorInstance& instance : instances) {
+        if (instance.name != name) {
+            continue;
+        }
+        if (!target.serial.IsEmpty() || !instance.runningKnown || !instance.running ||
+            instance.hdcPort < 1 || instance.hdcPort > 65535) {
+            problem = "Cannot verify a unique running emulator and its hdc port.";
+            return false;
+        }
+        target.serial = String("127.0.0.1:") + String::FromInteger(instance.hdcPort);
+    }
+    if (target.serial.IsEmpty() || !IsDeviceOfEmulator(findOwner, target.serial, name, configuration.EmulatorPath(),
+                                                       configuration.emulatorInstancePath, &target.pid)) {
+        problem = "Cannot verify the emulator's hdc listener. Check the running instances.";
+        if (!hdcProblem.IsEmpty()) {
+            problem.Append(" ");
+            problem.Append(hdcProblem);
+        }
+        return false;
+    }
+    return true;
+}
+
+// Reserve in the same order as BootTask and language screenshots: HDC serial, then instance.
+bool ReserveEmulator(const ToolContext& context, const String& name, PortOwnerFunction findOwner,
+                     Array<OwnedPointer<SystemLock>>& locks, EmulatorControlTarget& target, String& problem, uint64_t deadline) {
+    target.findOwner = findOwner;
+    if (!FindControlTarget(context, name, findOwner, target, problem, deadline) ||
+        !target.identity.Capture(target.serial, problem, findOwner)) {
+        return false;
+    }
+    if (target.identity.ProcessId() != target.pid) {
+        problem = "The device changed while reserving the emulator. Try again.";
+        return false;
+    }
+    locks.Push(OwnedPointer<SystemLock>(new SystemLock(DeviceLockName(target.serial))));
+    if (locks.Last()->Lock(0, context.cancellation) != LockOutcome::Locked) {
+        problem = "Cannot reserve the device. Check running jobs.";
+        return false;
+    }
+    locks.Push(OwnedPointer<SystemLock>(new SystemLock(EmulatorLockName(name))));
+    if (locks.Last()->Lock(0, context.cancellation) != LockOutcome::Locked) {
+        problem = "Cannot reserve the emulator. Check running jobs.";
+        return false;
+    }
+    EmulatorControlTarget current;
+    if (!FindControlTarget(context, name, findOwner, current, problem, deadline)) {
+        return false;
+    }
+    if (current.serial != target.serial || current.pid != target.pid || !target.identity.Verify(problem)) {
+        problem = "The device changed while reserving the emulator. Try again.";
+        return false;
+    }
+    return true;
+}
+
 class EmulatorStopTool : public Tool {
+    PortOwnerFunction findOwner;
 public:
+    explicit EmulatorStopTool(PortOwnerFunction lookup) : findOwner(lookup) {}
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription("emulator_stop", "Stop an emulator",
                                                            "Shuts a running emulator down. Its data stays.",
@@ -442,7 +571,13 @@ public:
         const String name = arguments.GetText(String("name"));
         const EmulatorClient client(*context.configuration, context.cancellation);
         String problem;
-        if (!client.Stop(name, 30000, problem)) {
+        Array<OwnedPointer<SystemLock>> locks;
+        EmulatorControlTarget target;
+        const uint64_t deadline = GetTickCount64() + 30000;
+        if (!ReserveEmulator(context, name, findOwner, locks, target, problem, deadline)) {
+            return ToolResult::Failure(problem);
+        }
+        if (!client.Stop(name, TimeLeft(deadline, 30000), problem, &target)) {
             return ToolResult::Failure(problem);
         }
         JsonValue data = JsonValue::NewObject();
@@ -453,7 +588,9 @@ public:
 };
 
 class EmulatorSimulateTool : public Tool {
+    PortOwnerFunction findOwner;
 public:
+    explicit EmulatorSimulateTool(PortOwnerFunction lookup) : findOwner(lookup) {}
     ToolDescription Describe() const override {
         ToolDescription description = MakeToolDescription(
             "emulator_simulate", "Simulate device events",
@@ -461,7 +598,7 @@ public:
             "language. Computers (2in1) support only volume, light and language.",
             simulateSchemaText);
         description.readOnly = false;
-        description.destructive = false;
+        description.destructive = true;
         description.idempotent = false;
         description.openWorld = false;
         return description;
@@ -479,6 +616,11 @@ public:
             return ToolResult::Failure(problem);
         }
         const EmulatorClient client(*context.configuration, context.cancellation);
+        Array<OwnedPointer<SystemLock>> locks;
+        EmulatorControlTarget target;
+        if (!ReserveEmulator(context, name, findOwner, locks, target, problem, GetTickCount64() + 30000)) {
+            return ToolResult::Failure(problem);
+        }
         const EmulatorOutcome outcome = client.Simulate(name, simulation);
         if (!outcome.succeeded) {
             return ToolResult::Failure(outcome.problem);
@@ -493,16 +635,24 @@ public:
 
 }  // namespace
 
-OwnedPointer<Tool> CreateEmulatorStartTool() {
-    return OwnedPointer<Tool>(new EmulatorStartTool());
+OwnedPointer<Tool> CreateEmulatorStartTool(PortOwnerFunction findOwner) {
+    return OwnedPointer<Tool>(new EmulatorStartTool(findOwner != nullptr ? findOwner : FindPortOwner));
 }
 
 OwnedPointer<Tool> CreateEmulatorStopTool() {
-    return OwnedPointer<Tool>(new EmulatorStopTool());
+    return CreateEmulatorStopTool(FindPortOwner);
+}
+
+OwnedPointer<Tool> CreateEmulatorStopTool(PortOwnerFunction findOwner) {
+    return OwnedPointer<Tool>(new EmulatorStopTool(findOwner != nullptr ? findOwner : FindPortOwner));
 }
 
 OwnedPointer<Tool> CreateEmulatorSimulateTool() {
-    return OwnedPointer<Tool>(new EmulatorSimulateTool());
+    return CreateEmulatorSimulateTool(FindPortOwner);
+}
+
+OwnedPointer<Tool> CreateEmulatorSimulateTool(PortOwnerFunction findOwner) {
+    return OwnedPointer<Tool>(new EmulatorSimulateTool(findOwner != nullptr ? findOwner : FindPortOwner));
 }
 
 }  // namespace HarmonyMcp

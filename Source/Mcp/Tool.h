@@ -40,16 +40,25 @@ private:
     bool errorFlag;
 };
 
+// Runs on the tool worker, outside server locks, if the reply cannot be handed off.
+class UndeliveredAction {
+public:
+    virtual ~UndeliveredAction() = default;
+    virtual void Run() = 0;
+};
+
 struct ToolContext {
     const Configuration* configuration = nullptr;
     JobManager* jobs = nullptr;
     const Event* cancellation = nullptr;                      // signaled when the client cancels the call
+    OwnedPointer<UndeliveredAction>* onUndelivered = nullptr; // synchronous calls only
 };
 
 class Tool {
 public:
     virtual ~Tool() = default;
     virtual ToolDescription Describe() const = 0;
+    virtual void EndSession(const Configuration&, uint64_t) {}
     // May run on several threads at the same time. Must return soon after context.cancellation is signaled.
     virtual ToolResult Execute(const JsonValue& arguments, const ToolContext& context) = 0;
 };
@@ -63,6 +72,11 @@ public:
     Tool* Find(const String& name) const noexcept;            // nullptr when unknown
     const JsonValue* FindInputSchema(const String& name) const noexcept;
     size_t Count() const noexcept;
+    void EndSession(const Configuration& config, uint64_t deadline) {
+        for (auto& entry : entries) {
+            entry.tool->EndSession(config, deadline);
+        }
+    }
     JsonValue ListJson() const;                               // array in the order of Add
 private:
     struct Entry {

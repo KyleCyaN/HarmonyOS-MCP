@@ -1,5 +1,6 @@
 #include "Adapters/BuildTools.h"
 
+#include "Core/FileSystem.h"
 #include "Core/Path.h"
 #include "Core/WideString.h"
 
@@ -118,6 +119,34 @@ ProcessRequest MakeNodeRequest(const Configuration& configuration, const String&
     return request;
 }
 
+ProcessResult RunNode(const Configuration& configuration, const String& scriptPath, const Array<String>& arguments,
+                      const String& workingDirectory, const Event* cancellation, uint32_t timeoutMilliseconds, bool writable) {
+    ProcessResult denied;
+    denied.systemError = ERROR_ACCESS_DENIED;
+    String problem;
+    Configuration checked = configuration;
+    if (!configuration.cacheRoot.IsEmpty()) {
+        const String root = ResolveRealPath(configuration.cacheRoot);
+        const char* const names[] = {"home", "hvigor", "npm"};
+        for (const char* name : names) {
+            String path;
+            if (!configuration.PrepareCacheDirectory(name, path, problem) || !SamePath(ParentOf(path), root)) {
+                return denied;
+            }
+        }
+        checked.cacheRoot = root;
+    } else if (!configuration.allowSystemDrive) {
+        return denied;
+    }
+    String actual;
+    const bool allowed = writable ? configuration.CheckWritePath(workingDirectory, actual, problem)
+                                  : configuration.CheckReadPath(workingDirectory, actual, problem);
+    if (!allowed || !SamePath(actual, workingDirectory) || !DirectoryExists(actual)) {
+        return denied;
+    }
+    return RunProcess(MakeNodeRequest(checked, scriptPath, arguments, actual, cancellation, timeoutMilliseconds));
+}
+
 String StripTerminalCodes(const String& text) {
     String result;
     result.Reserve(text.Length());
@@ -171,40 +200,10 @@ BuildReport ParseBuildOutput(const String& output, const String& errorOutput, bo
     const String strippedError = StripTerminalCodes(errorOutput);
 
     BuildReport report;
-    report.succeeded = exitedWithZero &&
-        (strippedOutput.Contains(String("BUILD SUCCESSFUL")) || strippedError.Contains(String("BUILD SUCCESSFUL")));
-
+    bool sawSuccess = false;
+    bool sawFailure = false;
     const String successMarker("BUILD SUCCESSFUL in ");
     const String failureMarker("BUILD FAILED in ");
-    String remainder;
-    bool hasDuration = false;
-    size_t durationStart = strippedOutput.IndexOf(successMarker);
-    if (durationStart != String::notFound) {
-        remainder = strippedOutput.Substring(durationStart + successMarker.Length());
-        hasDuration = true;
-    } else {
-        durationStart = strippedError.IndexOf(successMarker);
-        if (durationStart != String::notFound) {
-            remainder = strippedError.Substring(durationStart + successMarker.Length());
-            hasDuration = true;
-        } else {
-            durationStart = strippedOutput.IndexOf(failureMarker);
-            if (durationStart != String::notFound) {
-                remainder = strippedOutput.Substring(durationStart + failureMarker.Length());
-                hasDuration = true;
-            } else {
-                durationStart = strippedError.IndexOf(failureMarker);
-                if (durationStart != String::notFound) {
-                    remainder = strippedError.Substring(durationStart + failureMarker.Length());
-                    hasDuration = true;
-                }
-            }
-        }
-    }
-    if (hasDuration) {
-        const size_t lineEnd = remainder.IndexOf(String("\n"));
-        report.duration = remainder.Substring(0, lineEnd == String::notFound ? remainder.Length() : lineEnd).Trim();
-    }
 
     Array<BuildProblem> collected;
     size_t openProblem = String::notFound;
@@ -225,8 +224,19 @@ BuildReport ParseBuildOutput(const String& output, const String& errorOutput, bo
         return collected.Count() - 1;
     };
 
-    const Array<String> lines = strippedError.SplitLines();
+    Array<String> lines = strippedOutput.SplitLines();
+    const size_t firstErrorLine = lines.Count();
+    for (String& line : strippedError.SplitLines()) {
+        lines.Push(Move(line));
+    }
     for (size_t lineIndex = 0; lineIndex < lines.Count(); ++lineIndex) {
+        if (lineIndex == firstErrorLine) {
+            // A continuation cannot be matched across separately captured pipes.
+            openProblem = String::notFound;
+            pendingCode.Clear();
+            pendingHeading.Clear();
+            warningLocation.Clear();
+        }
         String text = lines[lineIndex].Trim();
         if (text.IsEmpty()) {
             continue;
@@ -234,6 +244,23 @@ BuildReport ParseBuildOutput(const String& output, const String& errorOutput, bo
         const String hvigorPrefix("> hvigor ");
         if (text.StartsWith(hvigorPrefix)) {
             text = text.Substring(hvigorPrefix.Length()).Trim();
+        }
+        const String summary = text.StartsWith("ERROR: ") ? text.Substring(7).Trim() : text;
+        if (summary == "BUILD FAILED" || summary.StartsWith(failureMarker)) {
+            sawFailure = true;
+            report.duration = summary.Substring(failureMarker.Length()).Trim();
+            continue;
+        }
+        if (text == "BUILD SUCCESSFUL" || text.StartsWith(successMarker)) {
+            sawSuccess = true;
+            if (!sawFailure) {
+                report.duration = text.Substring(successMarker.Length()).Trim();
+            }
+            continue;
+        }
+        if (text.StartsWith("ERROR: ") || text.StartsWith("Error Message: ") ||
+            text.Contains(": error: ") || text.Contains(": fatal error: ")) {
+            warningLocation.Clear();
         }
 
         // 1. A pending ArkTS warning location from the previous line.
@@ -283,7 +310,10 @@ BuildReport ParseBuildOutput(const String& output, const String& errorOutput, bo
             problem.severity = markerIsWarning ? String("warning") : String("error");
             SplitLocation(text.Substring(0, markerIndex), problem.file, problem.line, problem.column);
             problem.message = text.Substring(markerIndex + markerLength);
-            if (problem.line > 0) {
+            const String driver = FileNameOf(text.Substring(0, markerIndex)).ToLower();
+            const bool diagnostic = driver == "clang" || driver == "clang++" || driver == "ld.lld" || driver == "lld" ||
+                driver == "clang.exe" || driver == "clang++.exe" || driver == "ld.lld.exe" || driver == "lld.exe";
+            if (problem.line > 0 || (!markerIsWarning && diagnostic)) {
                 addProblem(problem);
                 openProblem = String::notFound;
                 continue;
@@ -308,6 +338,7 @@ BuildReport ParseBuildOutput(const String& output, const String& errorOutput, bo
             }
         }
         if (errorLabelIndex != String::notFound) {
+            sawFailure = true;
             const String rest = text.Substring(errorLabelIndex + 7).Trim();
             openProblem = String::notFound;
             if (rest.StartsWith(String("Failed :")) || rest.StartsWith(String("BUILD FAILED"))) {
@@ -405,6 +436,10 @@ BuildReport ParseBuildOutput(const String& output, const String& errorOutput, bo
             break;
         }
     }
+    // The streams have no common ordering. Conflicting summaries or explicit
+    // compiler errors cannot authorize selection and installation of packages.
+    report.explicitFailure = sawFailure || hasError;
+    report.succeeded = exitedWithZero && sawSuccess && !report.explicitFailure;
     if (!report.succeeded && !hasError) {
         BuildProblem problem;
         problem.severity = String("error");
@@ -442,12 +477,13 @@ bool ParseLintReport(const String& reportText, Array<BuildProblem>& problems) {
     if (!root.IsArray()) {
         return false;
     }
+    Array<BuildProblem> validated;
     for (size_t i = 0; i < root.Count(); ++i) {
         const JsonValue& item = root.ItemAt(i);
         const String file = item.GetText(String("filePath"));
         const JsonValue* messages = item.Find(String("messages"));
-        if (messages == nullptr || !messages->IsArray()) {
-            continue;
+        if (file.Trim().IsEmpty() || messages == nullptr || !messages->IsArray()) {
+            return false;
         }
         for (size_t j = 0; j < messages->Count(); ++j) {
             const JsonValue& message = messages->ItemAt(j);
@@ -456,15 +492,25 @@ bool ParseLintReport(const String& reportText, Array<BuildProblem>& problems) {
             if (severity == String("warn")) {
                 severity = String("warning");
             }
+            const JsonValue* line = message.Find("line");
+            const JsonValue* column = message.Find("column");
+            const JsonValue* rule = message.Find("rule");
+            if ((severity != "error" && severity != "warning" && severity != "suggestion") ||
+                !line || !line->IsInteger() || line->AsInteger() < 0 ||
+                !column || !column->IsInteger() || column->AsInteger() < 0 ||
+                message.GetText("message").Trim().IsEmpty() || !rule || !rule->IsText()) {
+                return false;
+            }
             problem.severity = severity;
             problem.code = message.GetText(String("rule"));
             problem.message = message.GetText(String("message"));
             problem.file = file;
             problem.line = message.GetInteger(String("line"));
             problem.column = message.GetInteger(String("column"));
-            problems.Push(problem);
+            validated.Push(Move(problem));
         }
     }
+    problems = Move(validated);
     return true;
 }
 

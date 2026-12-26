@@ -8,11 +8,13 @@ const char* const serverAddress = "https://connect-api.cloud.huawei.com/api/deve
 const uint32_t serverTimeoutMilliseconds = 30000;
 const size_t maximumAnswerBytes = 16777216;
 const size_t maximumReportBytes = 500;
+const int64_t requestId = 1;
+const char* const invalidAnswer = "The document server sent an invalid or mismatched response.";
 
 class RealTransport : public DocsTransport {
 public:
     HttpResult Post(const String& body, const Event* cancellation) const override {
-        return PostJson(String(serverAddress), body, serverTimeoutMilliseconds, maximumAnswerBytes, cancellation);
+        return PostJson(String(serverAddress), body, serverTimeoutMilliseconds, maximumAnswerBytes, cancellation, DocsReplyEnd);
     }
 };
 
@@ -30,42 +32,116 @@ String CutText(const String& text, size_t maximumBytes) {
 
 String FirstContentText(const JsonValue& result) {
     const JsonValue* content = result.Find(String("content"));
-    if (content == nullptr || !content->IsArray()) {
+    if (content == nullptr || !content->IsArray() || content->ItemAt(0).GetText("type") != "text") {
         return String();
     }
     return content->ItemAt(0).GetText(String("text"));
 }
 
-// Picks the JSON text of an answer: the body itself or the payload of a data line.
-String AnswerTextOf(const String& body) {
-    size_t textStart = 0;
+// One POST carries one call. A stream may also include notifications and replies to other requests.
+bool CollectReply(const String& text, JsonValue& reply) {
+    JsonValue message;
+    JsonParseError error;
+    if (!ParseJson(text, message, error) || message.GetText("jsonrpc") != "2.0") {
+        return false;
+    }
+    const JsonValue* id = message.Find("id");
+    if (message.Find("method")) {
+        return !message.GetText("method").IsEmpty() && !message.Find("error") && !message.Find("result");
+    }
+    if (!id || (!id->IsInteger() && !id->IsText())) {
+        return false;
+    }
+    if (!id->IsInteger() || id->AsInteger() != requestId) {
+        return true;
+    }
+    if (!reply.IsNull() || (message.Find("result") != nullptr) == (message.Find("error") != nullptr)) {
+        return false;
+    }
+    reply = Move(message);
+    return true;
+}
+
+bool ReadReply(const String& body, JsonValue& reply) {
+    const size_t start = body.StartsWith("\xEF\xBB\xBF") ? 3 : 0;
+    size_t textStart = start;
     while (textStart < body.Length() && (body[textStart] == ' ' || body[textStart] == '\t'
         || body[textStart] == '\r' || body[textStart] == '\n')) {
         ++textStart;
     }
     if (textStart < body.Length() && body[textStart] == '{') {
-        return body;
+        return CollectReply(body.Substring(textStart), reply) && reply.IsObject();
     }
-    String answer;
-    size_t position = 0;
-    while (position <= body.Length()) {
+    // SSE joins the data fields of one event with line feeds. Accept LF, CRLF and CR.
+    String payload;
+    size_t position = start;
+    while (position < body.Length()) {
         size_t lineEnd = position;
-        while (lineEnd < body.Length() && body[lineEnd] != '\n') {
+        while (lineEnd < body.Length() && body[lineEnd] != '\n' && body[lineEnd] != '\r') {
             ++lineEnd;
         }
         const String line = body.Substring(position, lineEnd - position);
-        if (line.StartsWith(String("data:"))) {
-            answer = line.Substring(String("data:").Length()).Trim();
-        }
-        if (lineEnd >= body.Length()) {
-            break;
+        if (line.IsEmpty()) {
+            if (!payload.IsEmpty() && payload != "[DONE]" && !CollectReply(payload, reply)) {
+                return false;
+            }
+            payload.Clear();
+        } else if (line == "data" || line.StartsWith("data:")) {
+            if (!payload.IsEmpty()) {
+                payload.AppendCharacter('\n');
+            }
+            payload.Append(line.Substring(line.StartsWith("data: ") ? 6 : 5));
         }
         position = lineEnd + 1;
+        if (position < body.Length() && body[lineEnd] == '\r' && body[position] == '\n') {
+            ++position;
+        }
     }
-    return answer;
+    return (payload.IsEmpty() || payload == "[DONE]" || CollectReply(payload, reply)) && reply.IsObject();
+}
+
+bool ServerProblem(const String& message, String& problem) {
+    problem = message.IsEmpty() ? String(invalidAnswer) :
+        String("The document server reported: ") + CutText(message, maximumReportBytes);
+    return false;
 }
 
 }  // namespace
+
+size_t DocsReplyEnd(const String& body, size_t& scanned, size_t& eventStart) {
+    // Scan each byte once. Ignore heartbeats and unrelated replies until a
+    // complete event contains our request ID. Plain JSON still ends at EOF.
+    const size_t first = body.StartsWith("\xEF\xBB\xBF") ? 3 : 0;
+    if (first < body.Length() && body[first] == '{') {
+        return 0;
+    }
+    size_t matchedEnd = 0;
+    for (; scanned < body.Length(); ++scanned) {
+        const char ch = body[scanned];
+        if (ch != '\r' && ch != '\n') {
+            continue;
+        }
+        size_t previous = scanned;
+        if (ch == '\n' && previous > 0 && body[previous - 1] == '\r') {
+            --previous;
+        }
+        if (previous <= eventStart || (body[previous - 1] != '\r' && body[previous - 1] != '\n')) {
+            continue;
+        }
+        const size_t end = scanned + ((ch == '\r' && scanned + 1 < body.Length() && body[scanned + 1] == '\n') ? 2 : 1);
+        if (!matchedEnd) {
+            JsonValue reply;
+            if (ReadReply(body.Substring(eventStart, end - eventStart), reply)) {
+                matchedEnd = end;
+            }
+        } else {
+            // Keep complete events already buffered so ReadReply can reject conflicting replies.
+            matchedEnd = end;
+        }
+        eventStart = end;
+    }
+    return matchedEnd;
+}
 
 DocsClient::DocsClient(const DocsTransport* usedTransport, const Event* cancellationEvent) noexcept
     : transport(usedTransport), cancellation(cancellationEvent) {
@@ -74,7 +150,7 @@ DocsClient::DocsClient(const DocsTransport* usedTransport, const Event* cancella
 bool DocsClient::CallServer(const char* toolName, const JsonValue& arguments, JsonValue& results, String& problem) const {
     JsonValue request = JsonValue::NewObject();
     request.SetText(String("jsonrpc"), String("2.0"));
-    request.SetInteger(String("id"), 1);
+    request.SetInteger(String("id"), requestId);
     request.SetText(String("method"), String("tools/call"));
     JsonValue parameters = JsonValue::NewObject();
     parameters.SetText(String("name"), String(toolName));
@@ -91,50 +167,53 @@ bool DocsClient::CallServer(const char* toolName, const JsonValue& arguments, Js
         problem = answer.problem;
         return false;
     }
-    const String answerText = AnswerTextOf(answer.body);
     JsonValue envelope;
-    JsonParseError parseError;
-    if (!ParseJson(answerText, envelope, parseError) || !envelope.IsObject()) {
-        problem = String("The document server sent an answer that cannot be read.");
+    if (!ReadReply(answer.body, envelope)) {
+        problem = invalidAnswer;
         return false;
     }
     const JsonValue* errorMember = envelope.Find(String("error"));
-    if (errorMember != nullptr && errorMember->IsObject()) {
-        problem = String("The document server reported: ") + errorMember->GetText(String("message"));
-        return false;
+    if (errorMember) {
+        return ServerProblem(errorMember->GetText("message"), problem);
     }
     const JsonValue* resultMember = envelope.Find(String("result"));
     if (resultMember == nullptr || !resultMember->IsObject()) {
-        problem = String("The document server sent an answer that cannot be read.");
+        problem = invalidAnswer;
         return false;
     }
     const JsonValue& result = *resultMember;
-    if (result.GetBoolean(String("isError"), false)) {
-        problem = String("The document server reported: ") + CutText(FirstContentText(result), maximumReportBytes);
+    const JsonValue* isError = result.Find("isError");
+    if (isError && isError->Kind() != JsonKind::Boolean) {
+        problem = invalidAnswer;
         return false;
     }
-    JsonValue data;
-    const JsonValue* structured = result.Find(String("structuredContent"));
-    if (structured != nullptr && structured->IsObject()) {
-        data = *structured;
-    } else {
+    if (result.GetBoolean(String("isError"), false)) {
+        return ServerProblem(FirstContentText(result), problem);
+    }
+    JsonValue parsed;
+    const JsonValue* data = result.Find("structuredContent");
+    if (!data) {
         JsonParseError dataError;
-        if (!ParseJson(FirstContentText(result), data, dataError)) {
-            problem = String("The document server sent an answer that cannot be read.");
+        if (!ParseJson(FirstContentText(result), parsed, dataError)) {
+            problem = invalidAnswer;
             return false;
         }
+        data = &parsed;
     }
-    const int64_t code = data.GetInteger(String("code"), 0);
-    if (code != 0) {
-        problem = String("The document server reported: ") + data.GetText(String("message"));
+    const JsonValue* code = data->Find("code");
+    if (!data->IsObject() || (code && !code->IsInteger())) {
+        problem = invalidAnswer;
         return false;
     }
-    const JsonValue* resultList = data.Find(String("resultList"));
-    if (resultList != nullptr && resultList->IsArray()) {
-        results = *resultList;
-    } else {
-        results = JsonValue::NewArray();
+    if (code && code->AsInteger() != 0) {
+        return ServerProblem(data->GetText("message"), problem);
     }
+    const JsonValue* resultList = data->Find("resultList");
+    if (!resultList || !resultList->IsArray()) {
+        problem = invalidAnswer;
+        return false;
+    }
+    results = *resultList;
     return true;
 }
 
@@ -152,12 +231,14 @@ bool DocsClient::Search(const String& query, int64_t count, Array<DocsHit>& hits
     for (size_t i = 0; i < results.Count(); ++i) {
         const JsonValue& item = results.ItemAt(i);
         const String name = item.GetText(String("parent"));
-        if (name.IsEmpty()) {
-            continue;
+        const JsonValue* content = item.Find("content");
+        if (name.Trim().IsEmpty() || !content || !content->IsText()) {
+            problem = invalidAnswer;
+            return false;
         }
         DocsHit hit;
         hit.name = name;
-        hit.content = item.GetText(String("content"));
+        hit.content = content->AsText();
         foundHits.Push(Move(hit));
     }
     hits = Move(foundHits);
@@ -180,11 +261,17 @@ bool DocsClient::ReadDocument(const String& name, DocsDocument& document, String
         return false;
     }
     const JsonValue& item = results.ItemAt(0);
+    const JsonValue* content = item.Find("content");
+    if (results.Count() != 1 || item.GetText("name") != name || !content || !content->IsText() ||
+        (item.Find("title") && !item.Find("title")->IsText()) || (item.Find("uri") && !item.Find("uri")->IsText())) {
+        problem = invalidAnswer;
+        return false;
+    }
     DocsDocument found;
     found.name = item.GetText(String("name"));
     found.title = item.GetText(String("title"));
     found.address = item.GetText(String("uri"));
-    found.content = item.GetText(String("content"));
+    found.content = content->AsText();
     document = Move(found);
     return true;
 }

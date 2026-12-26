@@ -1,4 +1,5 @@
 #include "FakeDeveco.h"
+#include "FakePortOwner.h"
 
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
@@ -96,6 +97,7 @@ FakeDeveco::FakeDeveco(const char* scratchName)
     settings.cacheRoot = JoinPath(scratchDirectory, String("Cache"));
     settings.projectRoots.Push(JoinPath(scratchDirectory, String("Projects")));
     settings.allowSystemDrive = true;
+    settings.deviceOwner = FakeLocalPortOwner;
 
     RemoveContent(settings.projectRoots[0]);
     RemoveContent(settings.emulatorImageRoot);

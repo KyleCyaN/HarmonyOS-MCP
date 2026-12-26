@@ -40,6 +40,26 @@ bool IsFailedOutcome(const String& outcome) {
     return outcome == "failed" || outcome == "error" || outcome == "unfinished";
 }
 
+bool EndsWithHookError(const String& line) {
+    return line.EndsWith(", error in beforeAll function") || line.EndsWith(", error in afterAll function");
+}
+
+// Immediately after suiteconsuming, the first line of a hook message can
+// look exactly like a legitimate class or worker declaration. Hypium puts
+// the distinguishing suffix on the last line of the message.
+bool HookContinues(const Array<String>& lines, size_t start) {
+    for (size_t i = start; i < lines.Count(); ++i) {
+        const String text = lines[i].Trim();
+        if (text.StartsWith("OHOS_REPORT_") || text.StartsWith("TestFinished-")) {
+            break;
+        }
+        if (EndsWithHookError(text)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void CountCases(TestReport& report) {
     report.passedCount = 0;
     report.failedCount = 0;
@@ -102,6 +122,51 @@ String CodeOutcome(int64_t outcomeCode) {
     return String("error");
 }
 
+bool MatchesSummary(const String& summary, const TestReport& report, bool requireAll = false) {
+    const Array<String> counts = summary.Split(',');
+    int64_t errors = 0;
+    for (const auto& item : report.cases) {
+        if (item.outcome == "error") {
+            ++errors;
+        }
+    }
+    struct Counter {
+        const char* label;
+        int64_t expected;
+        bool found = false;
+    };
+    Counter fields[] = {
+        {"Tests run:", static_cast<int64_t>(report.cases.Count())},
+        {"Pass:", report.passedCount},
+        {"Failure:", report.failedCount - errors},
+        {"Error:", errors},
+        {"Ignore:", report.ignoredCount}
+    };
+    for (const auto& item : counts) {
+        const String field = item.Trim();
+        for (auto& counter : fields) {
+            String value;
+            if (TakeRest(field, counter.label, value)) {
+                int64_t actual = 0;
+                if (counter.found || !value.ParseInteger(actual) || actual != counter.expected) {
+                    return false;
+                }
+                counter.found = true;
+                break;
+            }
+        }
+    }
+    // Device runners emit all five fields, sometimes followed by extra data such as SkipSpec.
+    if (requireAll) {
+        for (const auto& counter : fields) {
+            if (!counter.found) {
+                return false;
+            }
+        }
+    }
+    return fields[0].found;
+}
+
 }  // namespace
 
 TestReport ParseLocalTestReport(const String& text) {
@@ -109,16 +174,28 @@ TestReport ParseLocalTestReport(const String& text) {
     const Array<String> lines = text.SplitLines();
     String suite;
     TestCaseResult current;
+    String summary;
     bool isOpen = false;
+    size_t labelBytes = 0;
     String message;
 
     for (size_t i = 0; i < lines.Count(); ++i) {
         const String& line = lines[i];
         if (line.StartsWith(String("class="))) {
             suite = line.Substring(6);
+            if (suite.Length() > 4096 || report.finished) {
+                report.problem = "Invalid or oversized suite in the test report.";
+                return report;
+            }
             continue;
         }
         if (line.StartsWith(String("test="))) {
+            labelBytes += suite.Length() + line.Length();
+            if (report.finished || line.Length() <= 5 || line.Length() > 4101 || labelBytes > 4 * 1024 * 1024 ||
+                report.cases.Count() >= 50000) {
+                report.problem = "Unexpected or oversized test case list.";
+                return report;
+            }
             if (isOpen) {
                 current.outcome = String("unfinished");
                 current.message = CleanMessage(message, current.name);
@@ -131,7 +208,11 @@ TestReport ParseLocalTestReport(const String& text) {
             isOpen = true;
             continue;
         }
-        if (isOpen && line.StartsWith(String("result="))) {
+        if (line.StartsWith(String("result="))) {
+            if (!isOpen) {
+                report.problem = "Test result without an open case.";
+                return report;
+            }
             current.outcome = ResultOutcome(line.Substring(7));
             current.message = CleanMessage(message, current.name);
             report.cases.Push(current);
@@ -139,6 +220,14 @@ TestReport ParseLocalTestReport(const String& text) {
             continue;
         }
         if (line.StartsWith(String("Tests run:"))) {
+            if (isOpen) {
+                report.problem = "The local test summary arrived before the last case finished.";
+                return report;
+            }
+            if (report.finished) {
+                report.problem = "Multiple summaries were found in the test report.";
+            }
+            summary = line;
             report.finished = true;
             continue;
         }
@@ -165,6 +254,9 @@ TestReport ParseLocalTestReport(const String& text) {
         report.cases.Push(current);
     }
     CountCases(report);
+    if (report.finished && !MatchesSummary(summary, report)) {
+        report.problem = "The test summary does not match the recorded cases.";
+    }
     return report;
 }
 
@@ -177,7 +269,13 @@ TestReport ParseDeviceTestReport(const String& output) {
     Array<String> pendingStack;
     String key;
     bool isOpen = false;
+    bool hasTestField = false;
+    size_t labelBytes = 0;
     int64_t resultCode = 0;
+    bool hasResultCode = false;
+    int64_t reportCode = 0;
+    bool hasReportCode = false;
+    String summary;
     String resultMessage;
 
     for (size_t i = 0; i < lines.Count(); ++i) {
@@ -185,17 +283,25 @@ TestReport ParseDeviceTestReport(const String& output) {
         String rest;
         if (TakeRest(line, "OHOS_REPORT_STATUS_CODE:", rest)) {
             int64_t statusCode = 0;
-            if (!rest.ParseInteger(statusCode)) {
+            if (!rest.ParseInteger(statusCode) || report.finished || (statusCode == 1) == isOpen ||
+                name.IsEmpty() || (isOpen && (name != report.cases.Last().name || suite != report.cases.Last().suite))) {
+                report.problem = "The device test case records are incomplete or out of order.";
                 continue;
             }
             if (statusCode == 1) {
+                labelBytes += name.Length() + suite.Length();
+                if (name.Length() > 4096 || suite.Length() > 4096 || labelBytes > 4 * 1024 * 1024 ||
+                    report.cases.Count() >= 50000) {
+                    report.problem = "The device test case list exceeds the report limit.";
+                    return report;
+                }
                 TestCaseResult caseResult;
                 caseResult.suite = suite;
                 caseResult.name = name;
                 caseResult.outcome = String("unfinished");
                 report.cases.Push(caseResult);
                 isOpen = true;
-            } else if (isOpen) {
+            } else {
                 TestCaseResult& lastCase = report.cases.Last();
                 lastCase.outcome = CodeOutcome(statusCode);
                 if (lastCase.outcome == "failed" || lastCase.outcome == "error") {
@@ -203,7 +309,9 @@ TestReport ParseDeviceTestReport(const String& output) {
                     lastCase.stack = pendingStack;
                 }
                 isOpen = false;
+                name.Clear();
             }
+            hasTestField = false;
             message.Clear();
             pendingStack.Clear();
             key.Clear();
@@ -214,6 +322,20 @@ TestReport ParseDeviceTestReport(const String& output) {
             if (field.StartsWith(String(" "))) {
                 field = field.Substring(1);
             }
+            // Hypium's suiteDone prints a bare hook error after suiteconsuming,
+            // even when every case passed and both final codes are zero. The
+            // message may itself contain '=' or have several lines.
+            const String shortMessage("shortMsg=");
+            const bool suiteEnd = key == "suiteconsuming";
+            const bool hook = ((suiteEnd || !field.Contains("=")) && EndsWithHookError(field)) ||
+                (suiteEnd && HookContinues(lines, i + 1));
+            if (field.StartsWith(shortMessage) || hook ||
+                (suiteEnd && !field.StartsWith("currentWorkerName=") && !field.StartsWith("class="))) {
+                const String detail = field.StartsWith(shortMessage) ? field.Substring(shortMessage.Length()) : field;
+                report.problem = CutMessage(String("Device test suite ") + suite + " failed: " + detail);
+                key = "suiteError";
+                continue;
+            }
             const size_t separator = field.IndexOf(String("="));
             if (separator == String::notFound) {
                 continue;
@@ -223,6 +345,11 @@ TestReport ParseDeviceTestReport(const String& output) {
             if (fieldKey == "class") {
                 suite = value;
             } else if (fieldKey == "test") {
+                if (hasTestField || value.IsEmpty() || report.finished || hasResultCode) {
+                    report.problem = "Unexpected or duplicate device test name.";
+                    return report;
+                }
+                hasTestField = true;
                 name = value;
             } else if (fieldKey == "stream") {
                 message = value;
@@ -243,10 +370,22 @@ TestReport ParseDeviceTestReport(const String& output) {
             key = fieldKey;
             continue;
         }
-        if (line.StartsWith(String("OHOS_REPORT_RESULT:"))) {
-            if (line.Contains(String("Tests run:"))) {
+        if (TakeRest(line, "OHOS_REPORT_RESULT:", rest)) {
+            if (rest.StartsWith("stream=Tests run:")) {
+                if (report.finished || hasResultCode || isOpen || !name.IsEmpty()) {
+                    report.problem = "Unexpected or duplicate device test summary.";
+                }
+                summary = rest.Substring(String("stream=").Length());
                 report.finished = true;
             }
+            key.Clear();
+            continue;
+        }
+        if (TakeRest(line, "OHOS_REPORT_CODE:", rest)) {
+            if (hasReportCode || !rest.ParseInteger(reportCode)) {
+                report.problem = "Invalid or duplicate device test report code.";
+            }
+            hasReportCode = true;
             key.Clear();
             continue;
         }
@@ -255,10 +394,10 @@ TestReport ParseDeviceTestReport(const String& output) {
             continue;
         }
         if (TakeRest(line, "TestFinished-ResultCode:", rest)) {
-            int64_t finishedCode = 0;
-            if (rest.ParseInteger(finishedCode)) {
-                resultCode = finishedCode;
+            if (hasResultCode || !rest.ParseInteger(resultCode)) {
+                report.problem = "Invalid or duplicate device test runner result.";
             }
+            hasResultCode = true;
             key.Clear();
             continue;
         }
@@ -278,16 +417,23 @@ TestReport ParseDeviceTestReport(const String& output) {
         } else if (key == "stream") {
             message.AppendCharacter('\n');
             message.Append(line);
+        } else if (key == "suiteError" && report.problem.Length() < messageLimit) {
+            report.problem = CutMessage(report.problem + "\n" + trimmed);
         }
     }
 
-    if (resultCode != 0 && !resultMessage.IsEmpty()) {
-        report.problem = resultMessage;
-    }
-    if (report.problem.IsEmpty() && !report.finished) {
-        report.problem = DescribeDeviceError(output);
-    }
     CountCases(report);
+    if (resultCode != 0) {
+        report.problem = resultMessage.IsEmpty() ? String("Device test runner failed with code ") + String::FromInteger(resultCode) : resultMessage;
+    } else if (report.problem.IsEmpty()) {
+        if (!report.finished) {
+            report.problem = DescribeDeviceError(output);
+        } else if (!hasResultCode) {
+            report.problem = "The device test runner did not return a final result.";
+        } else if (!MatchesSummary(summary, report, true) || (reportCode != 0 && report.failedCount == 0)) {
+            report.problem = "The device test summary does not match the recorded cases.";
+        }
+    }
     return report;
 }
 

@@ -193,6 +193,48 @@ TEST_CASE(BuildSucceeded) {
     CHECK_INTEGER(report.warningCount, 1);
 }
 
+TEST_CASE(BuildRejectsContradictorySummaries) {
+    const String success("> hvigor BUILD SUCCESSFUL in 1 s");
+    const String failure("> hvigor ERROR: BUILD FAILED in 2 s");
+    const BuildReport mixed = ParseBuildOutput(success, failure, true);
+    CHECK(!mixed.succeeded);
+    CHECK(mixed.errorCount > 0);
+    CHECK_TEXT(mixed.duration.Data(), "2 s");
+    CHECK(!ParseBuildOutput(failure, success, true).succeeded);
+    CHECK(!ParseBuildOutput(success + "\n" + failure, String(), true).succeeded);
+    CHECK(!ParseBuildOutput("echo BUILD SUCCESSFUL in 1 s", String(), true).succeeded);
+    CHECK(!ParseBuildOutput(success, String(), false).succeeded);
+    CHECK(ParseBuildOutput(String(), success, true).succeeded);
+    const BuildReport stdoutError = ParseBuildOutput("F:/P/Index.cpp:8:3: error: compilation failed", success, true);
+    CHECK(!stdoutError.succeeded);
+    REQUIRE(stdoutError.problems.Count() == 1);
+    CHECK_TEXT(stdoutError.problems[0].file.Data(), "F:/P/Index.cpp");
+    CHECK_INTEGER(stdoutError.problems[0].line, 8);
+    const BuildReport stdoutWarning = ParseBuildOutput("> hvigor WARN: one warning\n" + success, String(), true);
+    CHECK(stdoutWarning.succeeded);
+    CHECK_INTEGER(stdoutWarning.warningCount, 1);
+}
+
+TEST_CASE(BuildRejectsLinkerErrorsWithoutLocations) {
+    const String success("> hvigor BUILD SUCCESSFUL in 1 s");
+    const BuildReport driver = ParseBuildOutput(success, "clang++: error: linker command failed with exit code 1", true);
+    CHECK(!driver.succeeded);
+    REQUIRE(driver.errorCount == 1 && driver.problems.Count() == 1);
+    CHECK(driver.problems[0].message.Contains("linker command failed"));
+    CHECK_INTEGER(driver.problems[0].line, 0);
+
+    const BuildReport linker = ParseBuildOutput("ld.lld: error: undefined symbol: missingFunction", success, true);
+    CHECK(!linker.succeeded);
+    REQUIRE(linker.errorCount == 1 && linker.problems.Count() == 1);
+    CHECK(linker.problems[0].message.Contains("undefined symbol: missingFunction"));
+    CHECK_INTEGER(linker.problems[0].line, 0);
+
+    const BuildReport ordinary = ParseBuildOutput("Generating help: error: example label\n" + success,
+                                                  "clang++: warning: argument unused during compilation", true);
+    CHECK(ordinary.succeeded);
+    CHECK_INTEGER(ordinary.errorCount, 0);
+}
+
 TEST_CASE(BuildUnknownFailure) {
     const BuildReport report = ParseBuildOutput(String(), String(), false);
     CHECK(!report.succeeded);
@@ -223,6 +265,20 @@ TEST_CASE(BuildLintReport) {
 
     Array<BuildProblem> invalidProblems;
     CHECK(!ParseLintReport(String("{"), invalidProblems));
+}
+
+TEST_CASE(LintRejectsIncompleteRecords) {
+    const char* const malformed[] = {
+        "[null]", "[{}]", R"([{"filePath":"a.ets","messages":null}])",
+        R"([{"messages":[]}])", R"([{"filePath":"test.ets","messages":[{}]}])",
+        R"([{"filePath":"a.ets","messages":[{"severity":"warn","line":1,"column":2,"rule":"lint","message":"ok"}]},null])",
+        R"([{"filePath":"a.ets","messages":[{"severity":"unknown","line":1,"column":2,"rule":"lint","message":"bad"}]}])"
+    };
+    for (const char* text : malformed) {
+        Array<BuildProblem> problems;
+        CHECK(!ParseLintReport(text, problems));
+        CHECK(problems.IsEmpty());
+    }
 }
 
 TEST_CASE(BuildDependencyList) {

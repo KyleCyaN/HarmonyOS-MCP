@@ -6,6 +6,7 @@
 #include "Core/FileSystem.h"
 #include "Core/Path.h"
 #include "Core/Process.h"
+#include "Core/WideString.h"
 #include "Tools/ProjectSupport.h"
 #include "Tools/ToolSupport.h"
 
@@ -62,6 +63,10 @@ constexpr int64_t defaultWaitSeconds = 45;
 constexpr int64_t defaultLintLimit = 100;
 
 bool DescribeProcessFailure(const ProcessResult& processResult, const char* programName, String& problem) {
+    if (processResult.status == ProcessStatus::Completed && processResult.outputTruncated) {
+        problem = String(programName) + " output was truncated. Cannot verify the result.";
+        return true;
+    }
     if (processResult.status == ProcessStatus::StartFailed) {
         problem = String(programName) + String(" could not be started: ") + DescribeSystemError(processResult.systemError);
         return true;
@@ -128,16 +133,57 @@ public:
         if (!OpenProject(arguments, *context.configuration, false, project, problem)) {
             return ToolResult::Failure(problem);
         }
+        Array<BuildArtifact> artifacts;
+        const String product = arguments.GetText("product");
+        if (!FindBuildArtifacts(project, product, artifacts, problem)) {
+            return ToolResult::Failure(problem);
+        }
         JsonValue data = ProjectToJson(project);
-        data.Set(String("artifacts"), ArtifactsToJson(FindBuildArtifacts(project, arguments.GetText(String("product"))), String()));
+        const String bundle = ProductBundleName(project, product);
+        if (!bundle.IsEmpty()) {
+            data.SetText("effectiveBundleName", bundle);
+        }
+        data.Set("artifacts", ArtifactsToJson(artifacts, String()));
         return ToolResult::SuccessWithData(data);
     }
 };
 
+bool CheckDependencyDirectory(const Configuration& configuration, const String& root, const String& moduleName,
+                              const String& directory, bool writable, String& problem) {
+    ProjectModel project;
+    if (!ReloadProject(configuration, root, writable, project, problem)) {
+        return false;
+    }
+    const ProjectModule* module = moduleName.IsEmpty() ? nullptr : FindModule(project, moduleName);
+    if ((!moduleName.IsEmpty() && !module) || !SamePath(module ? module->path : project.directory, directory) ||
+        !DirectoryExists(directory)) {
+        problem = String("The dependency directory is missing or has changed: ") + directory;
+        return false;
+    }
+    if (writable) {
+        return true;  // ReloadProject already checked the entire install scope.
+    }
+    const char* const files[] = {"oh-package.json5", "oh-package-lock.json5", "oh_modules"};
+    for (const char* file : files) {
+        const String expected = JoinPath(directory, file);
+        String actual;
+        if (!configuration.CheckReadPath(expected, actual, problem) || !SamePath(actual, expected) ||
+            !IsPathInside(actual, project.directory)) {
+            if (problem.IsEmpty()) {
+                problem = String("A dependency path was redirected: ") + expected;
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 class InstallDependenciesTask : public JobTask {
 public:
-    InstallDependenciesTask(const Configuration& toolConfiguration, const String& projectDirectory, const String& packageName)
-        : configuration(toolConfiguration), directory(projectDirectory), dependency(packageName) {}
+    InstallDependenciesTask(const Configuration& toolConfiguration, const String& projectDirectory, const String& requestedModule,
+                            const String& workingDirectory, const String& packageName)
+        : configuration(toolConfiguration), root(projectDirectory), moduleName(requestedModule), directory(workingDirectory),
+          dependency(packageName) {}
 
     bool Run(const Event& cancellation, JobProgress& progress, JsonValue& result) override {
         result = JsonValue::NewObject();
@@ -150,9 +196,13 @@ public:
         } else {
             nodeArguments.Push(dependency);
         }
-        const ProcessResult processResult = RunProcess(MakeNodeRequest(
-            configuration, configuration.OhpmScriptPath(), nodeArguments, directory, &cancellation, ohpmInstallTimeoutMilliseconds));
         String problem;
+        if (!CheckDependencyDirectory(configuration, root, moduleName, directory, true, problem)) {
+            result.SetText("problem", problem);
+            return false;
+        }
+        const ProcessResult processResult = RunNode(
+            configuration, configuration.OhpmScriptPath(), nodeArguments, directory, &cancellation, ohpmInstallTimeoutMilliseconds);
         if (DescribeProcessFailure(processResult, "ohpm", problem)) {
             result.SetText("problem", problem);
             return false;
@@ -168,6 +218,8 @@ public:
 
 private:
     const Configuration& configuration;
+    String root;
+    String moduleName;
     String directory;
     String dependency;
 };
@@ -181,6 +233,7 @@ public:
             "Lists or installs the ohpm dependencies of a project.",
             dependenciesSchemaText);
         description.openWorld = true;
+        description.destructive = true;  // install can change the manifest and lockfile
         return description;
     }
 
@@ -213,14 +266,17 @@ public:
         if (install) {
             const int64_t waitSeconds = arguments.GetInteger(String("waitSeconds"), defaultWaitSeconds);
             const Configuration& configuration = *context.configuration;
-            OwnedPointer<JobTask> task(new InstallDependenciesTask(configuration, directory, packageName));
-            return StartJob(context, String("Install dependencies"), Move(task), waitSeconds);
+            OwnedPointer<JobTask> task(new InstallDependenciesTask(configuration, project.directory, moduleName, directory, packageName));
+            return StartJob(context, String("Install dependencies"), Move(task), waitSeconds, project.directory);
         }
         Array<String> nodeArguments;
         nodeArguments.Push(String("list"));
-        const ProcessResult processResult = RunProcess(MakeNodeRequest(
+        if (!CheckDependencyDirectory(*context.configuration, project.directory, moduleName, directory, false, problem)) {
+            return ToolResult::Failure(problem);
+        }
+        const ProcessResult processResult = RunNode(
             *context.configuration, context.configuration->OhpmScriptPath(), nodeArguments, directory, context.cancellation,
-            ohpmListTimeoutMilliseconds));
+            ohpmListTimeoutMilliseconds, false);
         if (DescribeProcessFailure(processResult, "ohpm", problem)) {
             return ToolResult::Failure(problem);
         }
@@ -256,10 +312,14 @@ public:
         Array<String> nodeArguments;
         nodeArguments.Push(String("clean"));
         nodeArguments.Push(String("--no-daemon"));
-        const ProcessResult processResult = RunProcess(MakeNodeRequest(
-            configuration, configuration.HvigorScriptPath(), nodeArguments, directory, &cancellation,
-            hvigorCleanTimeoutMilliseconds));
         String problem;
+        ProjectModel project;
+        if (!ReloadProject(configuration, directory, true, project, problem)) {
+            result.SetText("problem", problem);
+            return false;
+        }
+        const ProcessResult processResult = RunNode(
+            configuration, configuration.HvigorScriptPath(), nodeArguments, directory, &cancellation, hvigorCleanTimeoutMilliseconds);
         if (DescribeProcessFailure(processResult, "hvigor", problem)) {
             result.SetText("problem", problem);
             return false;
@@ -306,9 +366,60 @@ public:
         const int64_t waitSeconds = arguments.GetInteger(String("waitSeconds"), defaultWaitSeconds);
         const Configuration& configuration = *context.configuration;
         OwnedPointer<JobTask> task(new CleanProjectTask(configuration, project.directory));
-        return StartJob(context, String("Clean project"), Move(task), waitSeconds);
+        return StartJob(context, String("Clean project"), Move(task), waitSeconds, project.directory);
     }
 };
+
+bool PrepareLintFolder(const Configuration& configuration, const String& project, String& folder, String& problem) {
+    String parent;
+    if (!configuration.cacheRoot.IsEmpty()) {
+        if (!configuration.PrepareCacheDirectory("lint", parent, problem)) {
+            return false;
+        }
+    } else {
+        const String expected = JoinPath(project, "build\\lint");
+        uint32_t systemError = 0;
+        if (!configuration.CheckWritePath(expected, parent, problem) || !SamePath(parent, expected) ||
+            !CreateDirectories(parent, systemError) || !SamePath(ResolveRealPath(parent), expected)) {
+            if (problem.IsEmpty()) {
+                problem = String("Cannot create or verify the lint report directory: ") + expected;
+            }
+            return false;
+        }
+    }
+    const String name = String::Format("run-%lu-%lu-%llu", GetCurrentProcessId(), GetCurrentThreadId(),
+                                       static_cast<unsigned long long>(GetTickCount64()));
+    folder = JoinPath(parent, name);
+    const WideString native(ExtendedPath(folder));
+    if (!SamePath(ResolveRealPath(parent), parent) || !CreateDirectoryW(native.Data(), nullptr)) {
+        problem = String("Cannot reserve a new lint report directory: ") + folder;
+        return false;
+    }
+    String checked;
+    if (!configuration.CheckWritePath(folder, checked, problem) || !SamePath(checked, folder)) {
+        problem = String("Cannot verify the new lint report directory: ") + folder;
+        return false;
+    }
+    return true;
+}
+
+// Only touch the file in the directory just reserved for this invocation. This
+// path is shared by completion, startup failure, cancellation and truncation.
+bool FinishLintReport(const Configuration& configuration, const String& path, bool read, String& text, JsonValue& result) {
+    String checked;
+    String problem;
+    if (!configuration.CheckWritePath(path, checked, problem) || !SamePath(checked, path)) {
+        result.SetText("cleanupProblem", String("Cannot verify the lint report location: ") + path);
+        return false;
+    }
+    uint32_t error = 0;
+    const bool gotReport = read && ReadWholeFile(path, lintReportLimitBytes, text, error);
+    const bool removed = RemoveFile(path, error) || error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    if (!RemoveEmptyDirectory(ParentOf(path), error) || !removed) {
+        result.SetText("cleanupProblem", String("Cannot fully remove the lint report directory: ") + ParentOf(path));
+    }
+    return gotReport;
+}
 
 class LintProjectTask : public JobTask {
 public:
@@ -321,20 +432,20 @@ public:
         result.SetText("project", directory);
         result.SetText("path", checkedDirectory);
         String problem;
-        const String reportDirectory = JoinPath(
-            configuration.cacheRoot.IsEmpty() ? JoinPath(directory, String("build")) : configuration.cacheRoot, String("lint"));
-        uint32_t directoryError = 0;
-        if (!CreateDirectories(reportDirectory, directoryError)) {
-            problem = String("The report directory could not be created: ") + DescribeSystemError(directoryError);
+        ProjectModel project;
+        String actual;
+        String reportDirectory;
+        if (!ReloadProject(configuration, directory, true, project, problem) ||
+            !configuration.CheckReadPath(checkedDirectory, actual, problem) || !SamePath(checkedDirectory, actual) ||
+            !IsPathInside(actual, directory) || (!FileExists(actual) && !DirectoryExists(actual)) ||
+            !PrepareLintFolder(configuration, directory, reportDirectory, problem)) {
+            if (problem.IsEmpty()) {
+                problem = String("The checked path is missing or has changed: ") + checkedDirectory;
+            }
             result.SetText("problem", problem);
             return false;
         }
-        const String reportPath = JoinPath(
-            reportDirectory,
-            String::Format(
-                "report-%u-%llu.json",
-                static_cast<unsigned int>(GetCurrentThreadId()),
-                static_cast<unsigned long long>(GetTickCount64())));
+        const String reportPath = JoinPath(reportDirectory, "report.json");
 
         Array<String> nodeArguments;
         nodeArguments.Push(String("-f"));
@@ -342,19 +453,25 @@ public:
         nodeArguments.Push(String("-o"));
         nodeArguments.Push(reportPath);
         nodeArguments.Push(checkedDirectory);
-        const ProcessResult processResult = RunProcess(MakeNodeRequest(
-            configuration, configuration.CodeLinterScriptPath(), nodeArguments, directory, &cancellation,
-            codeLinterTimeoutMilliseconds));
-        if (DescribeProcessFailure(processResult, "codelinter", problem)) {
+        const ProcessResult processResult = RunNode(
+            configuration, configuration.CodeLinterScriptPath(), nodeArguments, directory, &cancellation, codeLinterTimeoutMilliseconds);
+        const bool failed = DescribeProcessFailure(processResult, "codelinter", problem);
+        String reportText;
+        const bool reportRead = FinishLintReport(configuration, reportPath, !failed, reportText, result);
+        if (failed) {
             result.SetText("problem", problem);
             return false;
         }
 
-        String reportText;
-        uint32_t readError = 0;
-        const bool reportRead = ReadWholeFile(reportPath, lintReportLimitBytes, reportText, readError);
-        uint32_t removeError = 0;
-        (void)RemoveFile(reportPath, removeError);
+        // We do not pass --exit-on. A nonzero status is a tool failure even
+        // when an empty or partial JSON report was written before it exited.
+        if (processResult.exitCode != 0) {
+            result.SetInteger("exitCode", processResult.exitCode);
+            result.SetText("problem", String("The code linter failed with exit code ") +
+                           String::FromInteger(processResult.exitCode) + ". " +
+                           LimitText(StripTerminalCodes(processResult.errorOutput + processResult.output).Trim(), 4000));
+            return false;
+        }
         Array<BuildProblem> problems;
         if (!reportRead || !ParseLintReport(reportText, problems)) {
             const String detail = LimitText(StripTerminalCodes(processResult.errorOutput + processResult.output).Trim(), 4000);
@@ -434,7 +551,7 @@ public:
         const size_t findingsLimit = limit > 0 ? static_cast<size_t>(limit) : static_cast<size_t>(defaultLintLimit);
         const Configuration& configuration = *context.configuration;
         OwnedPointer<JobTask> task(new LintProjectTask(configuration, project.directory, checkedPath, findingsLimit));
-        return StartJob(context, String("Check code"), Move(task), waitSeconds);
+        return StartJob(context, String("Check code"), Move(task), waitSeconds, project.directory);
     }
 };
 

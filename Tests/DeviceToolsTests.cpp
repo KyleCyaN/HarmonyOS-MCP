@@ -3,6 +3,7 @@
 #include "FakeDeveco.h"
 #include "ToolTestSupport.h"
 #include "Tools/DeviceTools.h"
+#include "Tools/ToolSupport.h"
 
 namespace HarmonyMcp {
 
@@ -101,6 +102,46 @@ TEST_CASE(DeviceDisconnect) {
     const JsonValue data = DataOf(result);
     CHECK(!data.GetBoolean(String("connected"), true));
     CHECK_TEXT(CallLine(fake.HdcCalls(), 0).Data(), "tconn 10.0.0.2:5555 -remove");
+}
+
+TEST_CASE(DeviceDisconnectRespectsDeviceLock) {
+    FakeDeveco fake("DeviceDisconnectRespectsDeviceLock");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"json([{"match":"tconn","output":"Remove OK\n"}])json");
+    SystemLock held(DeviceLockName("10.0.0.2:5555"));
+    REQUIRE(held.Lock(0, nullptr) == LockOutcome::Locked);
+    JobManager jobs;
+    const ToolResult blocked = CallTool(WithBackgroundWait(CreateDeviceConnectTool),
+        R"json({"address":"10.0.0.2:5555","disconnect":true})json", &fake.Settings(), &jobs);
+    CHECK(blocked.IsError());
+    CHECK(TextOf(blocked).Contains("Cannot reserve the device"));
+    CHECK(fake.HdcCalls().Count() == 0);
+    const ToolResult other = CallTool(WithBackgroundWait(CreateDeviceConnectTool),
+        R"json({"address":"10.0.0.3:5555","disconnect":true})json", &fake.Settings(), &jobs);
+    CHECK(!other.IsError());
+    CHECK_TEXT(CallLine(fake.HdcCalls(), 0).Data(), "tconn 10.0.0.3:5555 -remove");
+}
+
+TEST_CASE(DeviceInfoCancelAfterSelection) {
+    FakeDeveco fake("DeviceInfoCancelAfterSelection");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"json([{"match":"list targets","output":"127.0.0.1:5555\t\tTCP\tConnected\tlocalhost\thdc\n"},
+        {"match":"param get","delayMilliseconds":10000}])json");
+    JobManager jobs;
+    const ToolResult result = CallTool(WithBackgroundWait(CreateDeviceInfoTool),
+        R"json({"waitSeconds":0})json", &fake.Settings(), &jobs);
+    const String identifier = DataOf(result).GetText("jobId");
+    REQUIRE(!identifier.IsEmpty());
+    for (int attempt = 0; attempt < 200 && fake.HdcCalls().Count() < 2; ++attempt) {
+        PauseFor(nullptr, 20);
+    }
+    REQUIRE(CallLine(fake.HdcCalls(), 1).Contains("param get"));
+    REQUIRE(jobs.Cancel(identifier));
+    REQUIRE(jobs.WaitForFinish(identifier, 3000, nullptr));
+    JobSnapshot snapshot;
+    REQUIRE(jobs.Snapshot(identifier, snapshot));
+    CHECK(snapshot.state == JobState::Cancelled);
+    CHECK(fake.HdcCalls().Count() == 2);
 }
 
 TEST_CASE(DeviceInfoDetails) {

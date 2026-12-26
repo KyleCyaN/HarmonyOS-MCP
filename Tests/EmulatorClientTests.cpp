@@ -162,6 +162,35 @@ TEST_CASE(EmulatorDeleteRunning) {
     CHECK_INTEGER(fake.EmulatorCalls().Count(), 1u);
 }
 
+TEST_CASE(EmulatorUnknownStateCannotAuthorizeDeleteOrStop) {
+    FakeDeveco fake("EmulatorUnknownStateCannotAuthorizeDeleteOrStop");
+    REQUIRE(fake.IsReady());
+    fake.SetEmulatorRules(R"json([{"match":"-list","output":"Phone\n","uses":1},
+        {"match":"-list","output":"[{\"name\":\"Phone\",\"isRunning\":\"pending\"}]"}])json");
+    EmulatorClient client(fake.Settings(), nullptr);
+    String problem;
+    CHECK(!client.Delete("Phone", problem));
+    CHECK(problem.Contains("Cannot verify"));
+    CHECK(!client.Delete("Phone", problem));
+    CHECK(problem.Contains("Cannot verify"));
+    CHECK(!client.Stop("Phone", 1000, problem));
+    CHECK(problem.Contains("Cannot verify"));
+    CHECK(fake.EmulatorCalls().Count() == 3);
+    CHECK(!fake.EmulatorCalls().Serialize().Contains("-delete Phone"));
+    CHECK(!fake.EmulatorCalls().Serialize().Contains("-stop Phone"));
+}
+
+TEST_CASE(EmulatorStopDoesNotAcceptUnknownPoll) {
+    FakeDeveco fake("EmulatorStopDoesNotAcceptUnknownPoll");
+    REQUIRE(fake.IsReady());
+    fake.SetEmulatorRules(R"json([{"match":"-list","output":"[{\"name\":\"Phone\",\"isRunning\":true}]","uses":1},
+        {"match":"-list","output":"[{\"name\":\"Phone\"}]"},{"match":"-stop"}])json");
+    EmulatorClient client(fake.Settings(), nullptr);
+    String problem;
+    CHECK(!client.Stop("Phone", 1000, problem));
+    CHECK(problem.Contains("Cannot verify"));
+}
+
 TEST_CASE(EmulatorStop) {
     FakeDeveco fake("EmulatorStop");
     REQUIRE(fake.IsReady());
@@ -173,6 +202,18 @@ TEST_CASE(EmulatorStop) {
     EmulatorClient client(fake.Settings(), nullptr);
     String problem;
     CHECK(client.Stop(String("Phone"), 5000, problem));
+}
+
+TEST_CASE(EmulatorStopTimeoutIncludesInitialDetails) {
+    FakeDeveco fake("EmulatorStopTimeoutIncludesInitialDetails");
+    REQUIRE(fake.IsReady());
+    fake.SetEmulatorRules(R"json([{"match":"-list","output":"[{\"name\":\"Phone\",\"isRunning\":true}]","delayMilliseconds":1500},
+        {"match":"-stop"}])json");
+    const EmulatorClient client(fake.Settings(), nullptr);
+    String problem;
+    CHECK(!client.Stop("Phone", 200, problem));
+    CHECK(problem.Contains("did not answer") || problem.Contains("Timed out"));
+    CHECK(!fake.EmulatorCalls().Serialize().Contains("-stop Phone"));
 }
 
 TEST_CASE(EmulatorStartFails) {

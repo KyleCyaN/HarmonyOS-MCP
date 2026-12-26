@@ -19,6 +19,7 @@ struct LogQuery {
 struct LogAnswer {
     Array<String> lines;                // oldest first
     size_t matchCount = 0;              // also counts lines that are not in lines
+    bool linesCut = false;              // a matching entry exceeded the per-entry byte limit
 };
 
 struct CrashEntry {
@@ -37,6 +38,7 @@ struct CrashReport {
 };
 
 bool ParseCrashName(const String& fileName, CrashEntry& entry);          // false when it is not the name of a crash file
+bool CrashMatchesApp(const CrashEntry& entry, const String& app);       // empty app accepts all processes
 CrashReport ParseCrashText(const String& text, size_t maximumBytes);
 
 // The functions return false and a text for the user on failure.
@@ -47,6 +49,7 @@ public:
     bool ListCrashes(const String& processName, Array<CrashEntry>& entries, String& problem) const;   // newest first; empty name: all
     bool ReadCrash(const String& fileName, size_t maximumBytes, CrashReport& report, String& problem) const;
 private:
+    bool ReadBatch(const LogQuery& query, size_t offset, String& startTime, LogAnswer& answer, String& problem) const;
     const HdcClient& client;
     String serial;
 };

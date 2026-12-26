@@ -210,7 +210,14 @@ void ReaderThreadFunction(void* rawContext) {
             break;
         }
         DWORD received = 0;
-        if (!ReadFile(context->pipe, buffer, static_cast<DWORD>(64 * 1024), &received, nullptr) || received == 0) {
+        if (!ReadFile(context->pipe, buffer, static_cast<DWORD>(64 * 1024), &received, nullptr)) {
+            const DWORD error = GetLastError();
+            if (error != ERROR_BROKEN_PIPE && error != ERROR_HANDLE_EOF) {
+                *context->truncated = true;
+            }
+            break;
+        }
+        if (received == 0) {
             break;
         }
         const size_t receivedCount = static_cast<size_t>(received);
@@ -312,6 +319,10 @@ ProcessResult RunProcess(const ProcessRequest& request) {
     if (request.program.IsEmpty()) {
         result.systemError = ERROR_FILE_NOT_FOUND;
         result.elapsedMilliseconds = GetTickCount64() - startTick;
+        return result;
+    }
+    if (request.cancelEvent != nullptr && WaitForSingleObject(static_cast<HANDLE>(request.cancelEvent), 0) == WAIT_OBJECT_0) {
+        result.status = ProcessStatus::Cancelled;
         return result;
     }
     const size_t argumentCount = request.arguments.Count();
@@ -485,6 +496,9 @@ ProcessResult RunProcess(const ProcessRequest& request) {
     uint32_t startError = 0;
     if (!outputReader.Start(ReaderThreadFunction, &outputContext) || !errorReader.Start(ReaderThreadFunction, &errorContext)) {
         startError = ERROR_NO_SYSTEM_RESOURCES;
+    } else if (request.cancelEvent != nullptr && WaitForSingleObject(static_cast<HANDLE>(request.cancelEvent), 0) == WAIT_OBJECT_0) {
+        result.status = ProcessStatus::Cancelled;
+        startError = ERROR_CANCELLED;
     } else if (ResumeThread(mainThread.Get()) == static_cast<DWORD>(-1)) {
         startError = GetLastError();
     }
@@ -500,6 +514,7 @@ ProcessResult RunProcess(const ProcessRequest& request) {
         return result;
     }
 
+    result.started = true;
     HANDLE waitHandles[2];
     DWORD waitCount = 1;
     waitHandles[0] = process.Get();
@@ -507,7 +522,15 @@ ProcessResult RunProcess(const ProcessRequest& request) {
         waitHandles[1] = static_cast<HANDLE>(request.cancelEvent);
         waitCount = 2;
     }
-    const DWORD timeout = request.timeoutMilliseconds == 0 ? INFINITE : static_cast<DWORD>(request.timeoutMilliseconds);
+    const auto remaining = [&request, startTick](DWORD maximum) {
+        if (!request.timeoutMilliseconds) {
+            return maximum;
+        }
+        const uint64_t elapsed = GetTickCount64() - startTick;
+        const DWORD left = elapsed >= request.timeoutMilliseconds ? 0 : static_cast<DWORD>(request.timeoutMilliseconds - elapsed);
+        return left < maximum ? left : maximum;
+    };
+    const DWORD timeout = remaining(INFINITE);
     const DWORD waitResult = WaitForMultipleObjects(waitCount, waitHandles, FALSE, timeout);
     if (waitResult == WAIT_OBJECT_0) {
         result.status = ProcessStatus::Completed;
@@ -522,7 +545,7 @@ ProcessResult RunProcess(const ProcessRequest& request) {
         } else {
             TerminateProcess(process.Get(), 1);
         }
-        WaitForSingleObject(process.Get(), 5000);
+        WaitForSingleObject(process.Get(), remaining(1000));
     }
 
     // Kill grandchildren that would keep the pipe write ends open.
@@ -532,8 +555,9 @@ ProcessResult RunProcess(const ProcessRequest& request) {
 
     // The program has ended; only a surviving grandchild can still hold the pipes. Both readers share one limit.
     const uint64_t drainStartTick = GetTickCount64();
-    const uint32_t drainLimitMilliseconds = 2000;
+    const uint32_t drainLimitMilliseconds = remaining(result.status == ProcessStatus::Completed ? 2000 : 200);
     if (!outputReader.Wait(drainLimitMilliseconds)) {
+        result.outputTruncated = true;
         InterlockedExchange(&outputContext.stopRequested, 1);
         while (!outputReader.Wait(50)) {
             CancelSynchronousIo(static_cast<HANDLE>(outputReader.Handle()));
@@ -542,6 +566,7 @@ ProcessResult RunProcess(const ProcessRequest& request) {
     const uint64_t drainElapsed = GetTickCount64() - drainStartTick;
     const uint32_t drainRemaining = drainElapsed >= drainLimitMilliseconds ? 0 : static_cast<uint32_t>(drainLimitMilliseconds - drainElapsed);
     if (!errorReader.Wait(drainRemaining)) {
+        result.outputTruncated = true;
         InterlockedExchange(&errorContext.stopRequested, 1);
         while (!errorReader.Wait(50)) {
             CancelSynchronousIo(static_cast<HANDLE>(errorReader.Handle()));
@@ -549,12 +574,15 @@ ProcessResult RunProcess(const ProcessRequest& request) {
     }
     outputReader.Join();
     errorReader.Join();
-    result.outputTruncated = outputTruncated || errorTruncated;
+    result.outputTruncated = result.outputTruncated || outputTruncated || errorTruncated;
 
     if (result.status == ProcessStatus::Completed) {
         DWORD exitCode = 0;
         if (GetExitCodeProcess(process.Get(), &exitCode)) {
             result.exitCode = exitCode;
+        } else {
+            result.systemError = GetLastError();
+            result.status = ProcessStatus::StartFailed;
         }
     }
     result.elapsedMilliseconds = GetTickCount64() - startTick;
@@ -563,6 +591,10 @@ ProcessResult RunProcess(const ProcessRequest& request) {
 
 DetachedResult StartDetachedProcess(const ProcessRequest& request, uint32_t observeMilliseconds) {
     DetachedResult result;
+    if (request.cancelEvent != nullptr && WaitForSingleObject(static_cast<HANDLE>(request.cancelEvent), 0) == WAIT_OBJECT_0) {
+        result.systemError = ERROR_CANCELLED;
+        return result;
+    }
 
     if (request.program.IsEmpty()) {
         result.systemError = ERROR_FILE_NOT_FOUND;

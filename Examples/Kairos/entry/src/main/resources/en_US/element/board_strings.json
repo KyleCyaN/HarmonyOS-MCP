@@ -1,0 +1,29 @@
+{
+  "string": [
+    { "name": "board_filter_all", "value": "All" },
+    { "name": "board_drop_hint", "value": "Drag tasks here" },
+    { "name": "board_search_hint", "value": "Search titles, notes or tags" },
+    { "name": "board_title", "value": "Task board" },
+    { "name": "settings_system", "value": "System" },
+    { "name": "settings_light", "value": "Light" },
+    { "name": "settings_dark", "value": "Dark" },
+    { "name": "settings_confirm_title", "value": "Please confirm" },
+    { "name": "settings_confirm", "value": "Confirm" },
+    { "name": "settings_restore_message", "value": "Sample data will replace all current tasks and focus sessions." },
+    { "name": "settings_clear_message", "value": "All tasks and focus sessions will be permanently deleted." },
+    { "name": "settings_appearance", "value": "Appearance" },
+    { "name": "settings_daily_goal", "value": "Daily focus goal" },
+    { "name": "settings_goal_minutes", "value": "%d min" },
+    { "name": "settings_minus", "value": "−" },
+    { "name": "settings_plus", "value": "+" },
+    { "name": "settings_goal_decrease", "value": "Decrease by 15 minutes" },
+    { "name": "settings_goal_increase", "value": "Increase by 15 minutes" },
+    { "name": "settings_data", "value": "Data" },
+    { "name": "settings_summary", "value": "Tasks (%1$d) and focus sessions (%2$d) are stored only on this device." },
+    { "name": "settings_restore", "value": "Restore samples" },
+    { "name": "settings_clear", "value": "Clear all data" },
+    { "name": "settings_about", "value": "About" },
+    { "name": "settings_version", "value": "Kairos 1.0.0 · Built with ArkTS and ArkUI" },
+    { "name": "settings_meaning", "value": "Kairos means “the right moment” in Ancient Greek." }
+  ]
+}

@@ -11,7 +11,6 @@ namespace HarmonyMcp {
 
 namespace {
 
-constexpr size_t maximumSdkPackageBytes = 1024 * 1024;
 constexpr uint32_t hdcVersionTimeoutMilliseconds = 10000;
 
 void AddMissingFile(DoctorFacts& facts, const char* label, const String& path) {
@@ -39,29 +38,6 @@ bool IsHypervisorPresent() {
     return presentResult;
 }
 
-void ReadSdkVersion(const Configuration& configuration, DoctorFacts& facts) {
-    const String packagePath = JoinPath(JoinPath(configuration.SdkPath(), String("default")), String("sdk-pkg.json"));
-    String content;
-    uint32_t systemError = 0;
-    if (!ReadWholeFile(packagePath, maximumSdkPackageBytes, content, systemError)) {
-        return;
-    }
-    JsonValue package;
-    JsonParseError parseError;
-    if (!ParseJson(content, package, parseError)) {
-        return;
-    }
-    if (!package.IsObject()) {
-        return;
-    }
-    const JsonValue* data = package.Find(String("data"));
-    if (data == nullptr || !data->IsObject()) {
-        return;
-    }
-    facts.sdkVersion = data->GetText("version");
-    facts.sdkApiVersion = data->GetText("apiVersion");
-}
-
 void ReadHdcVersion(const Configuration& configuration, const Event* cancellation, DoctorFacts& facts) {
     if (!FileExists(configuration.HdcPath())) {
         return;
@@ -75,7 +51,7 @@ void ReadHdcVersion(const Configuration& configuration, const Event* cancellatio
         request.cancelEvent = cancellation->Handle();
     }
     const ProcessResult result = RunProcess(request);
-    if (result.status != ProcessStatus::Completed || result.exitCode != 0) {
+    if (result.status != ProcessStatus::Completed || result.exitCode != 0 || result.outputTruncated) {
         return;
     }
     const Array<String> lines = result.output.SplitLines();
@@ -84,24 +60,85 @@ void ReadHdcVersion(const Configuration& configuration, const Event* cancellatio
     }
 }
 
+bool CompleteImage(const String& directory, const String& version, const String& architecture) {
+    Array<DirectoryEntry> entries;
+    uint32_t error = 0;
+    if (!ListDirectory(directory, entries, error)) {
+        return false;
+    }
+    const auto hasFile = [&entries](const char* name) {
+        for (const DirectoryEntry& entry : entries) {
+            if (entry.name.EqualsIgnoreCase(name) && !entry.isDirectory && !entry.isLink && entry.byteCount > 0) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (!hasFile("sdk-pkg.json") || !hasFile("system.img") || !hasFile("vendor.img") || !hasFile("userdata.img")) {
+        return false;
+    }
+    if (architecture.EqualsIgnoreCase("pc_all_x86") &&
+        (!hasFile("bzImage") || !hasFile("ramdisk.img") || !hasFile("sys_prod.img"))) {
+        return false;
+    }
+    if (architecture.EqualsIgnoreCase("pc_all_x86")) {
+        const String signatures = JoinPath(directory, "image_signature");
+        Array<DirectoryEntry> files;
+        if (!SamePath(ResolveRealPath(signatures), signatures) || !ListDirectory(signatures, files, error)) {
+            return false;
+        }
+        const char* const payloads[] = {"bzImage", "ramdisk.img", "sys_prod.img", "system.img", "userdata.img", "vendor.img"};
+        for (const char* payload : payloads) {
+            bool found = false;
+            for (const auto& file : files) {
+                if (!file.isDirectory && !file.isLink && file.byteCount && file.name.EqualsIgnoreCase(String(payload) + ".hwp7s")) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
+    }
+    String text;
+    JsonValue package;
+    JsonParseError parse;
+    if (!ReadWholeFile(JoinPath(directory, "sdk-pkg.json"), 1024 * 1024, text, error) || !ParseJson(text, package, parse)) {
+        return false;
+    }
+    const JsonValue* data = package.Find("data");
+    return data && !data->GetText("version").Trim().IsEmpty() &&
+           data->GetText("path").EqualsIgnoreCase(String("system-image,") + version + "," + architecture);
+}
+
 void FindImages(DoctorFacts& facts) {
     const String base = JoinPath(facts.imageRoot, String("system-image"));
     Array<DirectoryEntry> versions;
     uint32_t systemError = 0;
     if (!ListDirectory(base, versions, systemError)) {
+        if (systemError != ERROR_FILE_NOT_FOUND && systemError != ERROR_PATH_NOT_FOUND) {
+            facts.incompleteImages.Push(String("Cannot enumerate ") + base);
+        }
         return;
     }
     for (size_t i = 0; i < versions.Count(); ++i) {
-        if (!versions[i].isDirectory) {
+        if (!versions[i].isDirectory || versions[i].isLink) {
             continue;
         }
         Array<DirectoryEntry> images;
         if (!ListDirectory(JoinPath(base, versions[i].name), images, systemError)) {
+            facts.incompleteImages.Push(String("Cannot enumerate ") + versions[i].name);
             continue;
         }
         for (size_t j = 0; j < images.Count(); ++j) {
             if (images[j].isDirectory) {
-                facts.installedImages.Push(versions[i].name + String("\\") + images[j].name);
+                const String relative = versions[i].name + String("\\") + images[j].name;
+                if (!images[j].isLink && CompleteImage(JoinPath(base, relative), versions[i].name, images[j].name)) {
+                    facts.installedImages.Push(relative);
+                } else {
+                    facts.incompleteImages.Push(relative);
+                }
             }
         }
     }
@@ -207,7 +244,9 @@ DoctorFacts CollectDoctorFacts(const Configuration& configuration, const Configu
         if (!DirectoryExists(javaHome)) {
             facts.missingComponents.Push(String::Format("java: %s", javaHome.Data()));
         }
-        ReadSdkVersion(configuration, facts);
+        const JsonValue sdk = configuration.ReadSdkMetadata();
+        facts.sdkVersion = sdk.GetText("version");
+        facts.sdkApiVersion = sdk.GetText("apiVersion");
         ReadHdcVersion(configuration, cancellation, facts);
     }
 
@@ -279,7 +318,14 @@ JsonValue BuildDoctorReport(const Configuration& configuration, const DoctorFact
                  "virtualization in the firmware, then restart. Real devices work without it.");
     }
 
-    if (facts.installedImages.IsEmpty()) {
+    if (!facts.incompleteImages.IsEmpty()) {
+        String message = String("Incomplete or unverified images: ") + JoinTexts(facts.incompleteImages);
+        if (!facts.installedImages.IsEmpty()) {
+            message.Append(String(". Installed images: ") + JoinTexts(facts.installedImages));
+        }
+        AddCheck(checks, "emulator_images", "warning", message,
+                 "Check the image metadata and payload files in DevEco Studio under Tools > Device Manager.");
+    } else if (facts.installedImages.IsEmpty()) {
         String imageMessage = facts.imageRoot.IsEmpty()
             ? String("No emulator image directory is known.")
             : String("No emulator image is installed in ") + facts.imageRoot + String(".");

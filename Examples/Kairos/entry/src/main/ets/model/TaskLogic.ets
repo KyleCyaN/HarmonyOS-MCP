@@ -12,7 +12,8 @@ export function addDays(dayStart: number, days: number): number {
   return date.getTime();
 }
 
-export function filterTasks(tasks: TaskItem[], status: TaskStatus, keyword: string, priority: number): TaskItem[] {
+export function filterTasks(tasks: TaskItem[], status: TaskStatus, keyword: string, priority: number,
+  displayTag?: (tag: string) => string): TaskItem[] {
   const key = keyword.trim().toLowerCase();
   const list = tasks.filter((task: TaskItem) => {
     if (task.status !== status) {
@@ -25,7 +26,7 @@ export function filterTasks(tasks: TaskItem[], status: TaskStatus, keyword: stri
       return true;
     }
     return task.title.toLowerCase().includes(key) || task.note.toLowerCase().includes(key) ||
-      task.tag.toLowerCase().includes(key);
+      task.tag.toLowerCase().includes(key) || (displayTag !== undefined && displayTag(task.tag).toLowerCase().includes(key));
   });
   list.sort((a: TaskItem, b: TaskItem) => {
     if (status === TaskStatus.Done) {
@@ -76,12 +77,12 @@ export function focusMinutesOn(records: FocusRecord[], time: number): number {
 }
 
 export function lastDays(records: FocusRecord[], now: number, count: number): DayValue[] {
-  const weekNames: string[] = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const weekNames: string[] = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
   const result: DayValue[] = [];
   const today = startOfDay(now);
   for (let i = count - 1; i >= 0; i--) {
     const dayStart = addDays(today, -i);
-    const label = i === 0 ? '今天' : weekNames[new Date(dayStart).getDay()];
+    const label = i === 0 ? 'today' : weekNames[new Date(dayStart).getDay()];
     const item: DayValue = {
       label: label,
       dayStart: dayStart,
@@ -116,6 +117,29 @@ export function completionRate(tasks: TaskItem[]): number {
     }
   });
   return Math.round(done * 100 / tasks.length);
+}
+
+// Monotonic milliseconds include sleep. Retain the fractional second during a pause.
+export class FocusCountdown {
+  private deadline: number = 0;
+  private pausedMs: number = 0;
+
+  start(now: number, totalSeconds: number): void {
+    this.deadline = now + totalSeconds * 1000;
+  }
+
+  remaining(now: number): number {
+    return Math.max(0, Math.ceil((this.deadline - now) / 1000));
+  }
+
+  pause(now: number): number {
+    this.pausedMs = Math.max(0, this.deadline - now);
+    return this.remaining(now);
+  }
+
+  resume(now: number): void {
+    this.deadline = now + this.pausedMs;
+  }
 }
 
 export function formatClock(seconds: number): string {

@@ -71,14 +71,14 @@ public:
             return ToolResult::Failure(problem);
         }
         JsonValue results = JsonValue::NewArray();
-        for (size_t i = 0; i < hits.Count(); ++i) {
+        for (size_t i = 0; i < hits.Count() && i < static_cast<size_t>(count); ++i) {
             JsonValue hit = JsonValue::NewObject();
             hit.SetText(String("name"), hits[i].name);
             hit.SetText(String("content"), LimitText(hits[i].content, maximumSearchPartBytes));
             results.Push(Move(hit));
         }
         JsonValue data = JsonValue::NewObject();
-        data.SetInteger(String("count"), static_cast<int64_t>(hits.Count()));
+        data.SetInteger(String("count"), static_cast<int64_t>(results.Count()));
         data.Set(String("results"), Move(results));
         if (hits.IsEmpty()) {
             data.SetText(String("hint"), String("Nothing was found. Try other words, also Chinese ones."));
@@ -98,7 +98,7 @@ public:
         ToolDescription description = MakeToolDescription(
             "docs_read",
             "Read a document",
-            "Reads an official HarmonyOS document as Markdown. Long documents come in parts: use heading for one section or offset for the next part.",
+            "Reads an official HarmonyOS document as Markdown. Repeat the same heading with nextOffset to continue within a section. Omit heading for the entire document.",
             "{\"type\":\"object\",\"properties\":{"
             "\"name\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":500,\"description\":\"Name from docs_search or the address of the page on developer.huawei.com.\"},"
             "\"heading\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":200,\"description\":\"Read only the section whose heading contains this text, ignoring case.\"},"
@@ -123,9 +123,6 @@ public:
         }
         if (hasHeading && wantedHeading.IsEmpty()) {
             return ToolResult::Failure(String("The heading must not be empty."));
-        }
-        if (hasHeading && hasOffset) {
-            return ToolResult::Failure(String("Use either heading or offset."));
         }
         if (requestedOffset < 0 || requestedMaxBytes < 1000 || requestedMaxBytes > 60000) {
             return ToolResult::Failure(String("The offset or maxBytes value is out of range."));
@@ -169,7 +166,11 @@ public:
             }
         }
         const size_t sectionLength = sectionEnd - sectionStart;
-        const size_t requestedStart = hasOffset ? static_cast<size_t>(requestedOffset) : 0;
+        if (hasHeading && hasOffset && (static_cast<size_t>(requestedOffset) < sectionStart ||
+            static_cast<size_t>(requestedOffset) >= sectionEnd)) {
+            return ToolResult::Failure("The offset is outside the selected section.");
+        }
+        const size_t requestedStart = hasOffset ? static_cast<size_t>(requestedOffset) - sectionStart : 0;
         if (requestedStart > sectionLength) {
             return ToolResult::Failure(String::Format("The document has only %zu bytes.", sectionLength));
         }

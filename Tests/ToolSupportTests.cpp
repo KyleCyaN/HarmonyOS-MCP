@@ -7,6 +7,7 @@
 #include "FakeDeveco.h"
 #include "ToolTestSupport.h"
 #include "Tools/JobStatusTool.h"
+#include "Tools/DeviceTools.h"
 #include "Tools/ProjectSupport.h"
 #include "Tools/ToolSupport.h"
 
@@ -98,6 +99,103 @@ TEST_CASE(SupportStartJob) {
     const ToolResult noJobsResult = StartJob(noJobsContext, String("none"), MakeNumberTask(true), 0);
     CHECK(noJobsResult.IsError());
     CHECK_TEXT(TextOf(noJobsResult).Data(), "Jobs are not available.");
+}
+
+TEST_CASE(ConflictingDeviceJobIsRejected) {
+    JobManager manager;
+    ToolContext context;
+    context.jobs = &manager;
+    const String serial = "JobTestDevice";
+    SystemLock held(DeviceLockName(serial));
+    REQUIRE(held.Lock(0, nullptr) == LockOutcome::Locked);
+    const ToolResult blocked = StartJob(context, "busy", MakeNumberTask(true), 2, String(), serial);
+    CHECK(blocked.IsError());
+    CHECK(TextOf(blocked).Contains("Cannot reserve the device"));
+    CHECK(!StartJob(context, "other", MakeNumberTask(true), 2, String(), "OtherDevice").IsError());
+    held.Unlock();
+    CHECK(!StartJob(context, "released", MakeNumberTask(true), 2, String(), serial).IsError());
+}
+
+TEST_CASE(BackgroundToolFastAndDeferred) {
+    FakeDeveco fake("BackgroundTool");
+    REQUIRE(fake.IsReady());
+    fake.SetHdcRules(R"json([{"match":"list targets","output":"localhost:5555\t\tTCP\tConnected\tlocalhost\thdc\n","delayMilliseconds":200}])json");
+    JobManager jobs;
+    const ToolResult fast = CallTool(WithBackgroundWait(CreateDeviceListTool), "{}", &fake.Settings(), &jobs);
+    REQUIRE(!fast.IsError());
+    CHECK(DataOf(fast).Find("devices") != nullptr);
+    const ToolResult asyncResult = CallTool(WithBackgroundWait(CreateDeviceListTool), "{\"waitSeconds\":0}", &fake.Settings(), &jobs);
+    const JsonValue data = DataOf(asyncResult);
+    REQUIRE(data.GetText("state") == "running");
+    REQUIRE(jobs.WaitForFinish(data.GetText("jobId"), 3000, nullptr));
+    JobSnapshot snapshot;
+    REQUIRE(jobs.Snapshot(data.GetText("jobId"), snapshot));
+    CHECK_TEXT(snapshot.result.Serialize().Data(), DataOf(fast).Serialize().Data());
+}
+
+TEST_CASE(SuccessfulJobResponseHasBoundedFallback) {
+    JobSnapshot snapshot;
+    snapshot.identifier = "job-73";
+    snapshot.state = JobState::Succeeded;
+    snapshot.result = JsonValue::NewObject();
+    snapshot.result.SetText("payload", "large application test payload above limit");
+    snapshot.jpeg = "aW1hZ2U=";
+    const JsonValue polled = JobStatusData(snapshot, 32);
+    CHECK(polled.GetBoolean("truncated"));
+    CHECK(polled.GetText("jobId") == snapshot.identifier);
+    CHECK(polled.GetText("state") == "succeeded");
+    const ToolResult deferred = JobStartResult(snapshot, 0, false, 32);
+    CHECK(!deferred.IsError());
+    CHECK_INTEGER(deferred.Content().Count(), 1);
+    CHECK(DataOf(deferred).GetBoolean("truncated"));
+    const ToolResult direct = JobStartResult(snapshot, 5, true, 32);
+    CHECK(DataOf(direct).GetText("jobId") == snapshot.identifier);
+    CHECK(DataOf(direct).GetBoolean("truncated"));
+    CHECK(!JobStatusData(snapshot).GetBoolean("truncated"));
+}
+
+TEST_CASE(FailedJobResponseHasBoundedFallback) {
+    JobSnapshot snapshot;
+    snapshot.identifier = "job-72";
+    snapshot.state = JobState::Failed;
+    snapshot.result = JsonValue::NewObject();
+    snapshot.result.SetText("problem", "failed to run");
+    snapshot.result.SetText("log", "large\ntrace");
+    const JsonValue polled = JobStatusData(snapshot, 32);
+    CHECK(polled.GetBoolean("truncated"));
+    CHECK(polled.GetText("jobId") == snapshot.identifier);
+    CHECK(polled.GetText("state") == "failed");
+    const ToolResult result = JobStartResult(snapshot, 0, false, 32);
+    CHECK(result.IsError());
+    const JsonValue data = DataOf(result);
+    CHECK(data.GetText("jobId") == snapshot.identifier);
+    CHECK(data.GetText("state") == "failed");
+    CHECK(data.GetBoolean("truncated"));
+    REQUIRE(data.Find("result") != nullptr);
+    CHECK(data.Find("result")->GetText("problem") == "failed to run");
+    CHECK(!result.ToJson().Serialize().Contains("trace"));
+}
+
+TEST_CASE(BackgroundToolZeroWaitKeepsFinishedJobId) {
+    // Reproduce completion before the first snapshot, independent of worker scheduling.
+    JobManager jobs;
+    for (int i = 0; i < 2; ++i) {
+        const bool succeeds = i == 0;
+        const String identifier = jobs.Start("instant", MakeNumberTask(succeeds));
+        JobSnapshot snapshot;
+        REQUIRE(jobs.Snapshot(identifier, snapshot, 2000));
+        REQUIRE(snapshot.state == (succeeds ? JobState::Succeeded : JobState::Failed));
+        const ToolResult deferred = JobStartResult(snapshot, 0, true);
+        CHECK(deferred.IsError() == !succeeds);
+        const JsonValue data = DataOf(deferred);
+        CHECK(data.GetText("jobId") == identifier);
+        CHECK_TEXT(data.GetText("state").Data(), succeeds ? "succeeded" : "failed");
+        REQUIRE(data.Find("result") != nullptr);
+        CHECK_INTEGER(data.Find("result")->GetInteger("value"), 7);
+        const ToolResult direct = JobStartResult(snapshot, 1, true);
+        CHECK(direct.IsError() == !succeeds);
+        CHECK(DataOf(direct).Find("jobId") == nullptr);
+    }
 }
 
 TEST_CASE(SupportLimitText) {

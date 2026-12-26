@@ -122,6 +122,28 @@ TEST_CASE(JsonRejectsInvalidInput) {
     }
 }
 
+TEST_CASE(JsonRejectsMalformedUtf8AndLimitsDecodedValues) {
+    JsonValue value;
+    JsonParseError error;
+    CHECK(!ParseJson("\"\xff\"", value, error));
+    CHECK_INTEGER(error.byteOffset, 1);
+    CHECK(!ParseJson("{\"\xc0\x80\":1}", value, error));
+    CHECK(!ParseJson("\"\xe2\x82\"", value, error));
+    CHECK(ParseJson("\"\xe4\xb8\xad\"", value, error));
+    const JsonParseLimits limits{4, 2, true};
+    CHECK(ParseJson(R"({"a":[1],"b":2})", value, error, limits));
+    CHECK(!ParseJson("[1,2,3,4]", value, error, limits));
+    CHECK_TEXT(error.message.Data(), "too many JSON values");
+    CHECK(value.IsNull());
+    CHECK(!ParseJson(R"({"a":1,"a":2,"a":3})", value, error, limits));
+    CHECK_TEXT(error.message.Data(), "too many JSON object members");
+    CHECK(ParseJson(R"({"a":{"b":1,"c":2}})", value, error, limits));
+    CHECK(!ParseJson(R"("\ud800")", value, error, limits));
+    CHECK(!ParseJson(R"("\udc00")", value, error, limits));
+    CHECK(ParseJson(R"("\ufffd\ud83d\ude00")", value, error, limits));
+    CHECK_TEXT(value.AsText().Data(), "\xef\xbf\xbd\xf0\x9f\x98\x80");
+}
+
 TEST_CASE(JsonErrorOffset) {
     JsonValue value;
     JsonParseError error;

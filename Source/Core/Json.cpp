@@ -18,7 +18,29 @@ bool IsFinite(double value) noexcept {
     return isfinite(value);
 }
 
-void AppendControlEscape(String& output, uint8_t byte) {
+struct JsonOutput {
+    String text;
+    size_t limit;
+    bool overflow = false;
+
+    void Append(const char* data, size_t count) {
+        if (overflow || count > limit - text.Length()) {
+            overflow = true;
+            return;
+        }
+        text.Append(data, count);
+    }
+    void Append(const String& data) { Append(data.Data(), data.Length()); }
+    void AppendCharacter(char byte) {
+        if (!overflow && text.Length() < limit) {
+            text.AppendCharacter(byte);
+        } else {
+            overflow = true;
+        }
+    }
+};
+
+void AppendControlEscape(JsonOutput& output, uint8_t byte) {
     char characters[7];
     characters[0] = '\\';
     characters[1] = 'u';
@@ -82,10 +104,14 @@ size_t ValidUtf8Length(const String& text, size_t index) noexcept {
     return 0;
 }
 
-void AppendEscapedText(String& output, const String& text) {
+void AppendEscapedText(JsonOutput& output, const String& text) {
+    if (text.Length() > output.limit - output.text.Length()) {
+        output.overflow = true;
+        return;
+    }
     output.AppendCharacter('"');
     size_t index = 0;
-    while (index < text.Length()) {
+    while (index < text.Length() && !output.overflow) {
         uint8_t byte = static_cast<uint8_t>(text[index]);
         if (byte < 0x80) {
             switch (byte) {
@@ -161,11 +187,11 @@ String FormatDouble(double value) {
     return text;
 }
 
-void SerializeDouble(double value, String& output) {
+void SerializeDouble(double value, JsonOutput& output) {
     output.Append(FormatDouble(value));
 }
 
-void SerializeCompact(const JsonValue& value, String& output) {
+void SerializeCompact(const JsonValue& value, JsonOutput& output) {
     switch (value.Kind()) {
         case JsonKind::Null:
             output.Append("null", 4);
@@ -194,7 +220,7 @@ void SerializeCompact(const JsonValue& value, String& output) {
             break;
         case JsonKind::Array:
             output.AppendCharacter('[');
-            for (size_t index = 0; index < value.Count(); ++index) {
+            for (size_t index = 0; index < value.Count() && !output.overflow; ++index) {
                 if (index > 0) {
                     output.AppendCharacter(',');
                 }
@@ -204,7 +230,7 @@ void SerializeCompact(const JsonValue& value, String& output) {
             break;
         case JsonKind::Object:
             output.AppendCharacter('{');
-            for (size_t index = 0; index < value.Count(); ++index) {
+            for (size_t index = 0; index < value.Count() && !output.overflow; ++index) {
                 const JsonMember& member = value.MemberAt(index);
                 if (index > 0) {
                     output.AppendCharacter(',');
@@ -218,13 +244,13 @@ void SerializeCompact(const JsonValue& value, String& output) {
     }
 }
 
-void AppendIndent(String& output, size_t depth) {
+void AppendIndent(JsonOutput& output, size_t depth) {
     for (size_t i = 0; i < depth; ++i) {
         output.Append("  ", 2);
     }
 }
 
-void SerializePrettyValue(const JsonValue& value, size_t depth, String& output) {
+void SerializePrettyValue(const JsonValue& value, size_t depth, JsonOutput& output) {
     switch (value.Kind()) {
         case JsonKind::Array:
             if (value.Count() == 0) {
@@ -233,7 +259,7 @@ void SerializePrettyValue(const JsonValue& value, size_t depth, String& output) 
             }
             output.AppendCharacter('[');
             output.AppendCharacter('\n');
-            for (size_t index = 0; index < value.Count(); ++index) {
+            for (size_t index = 0; index < value.Count() && !output.overflow; ++index) {
                 AppendIndent(output, depth + 1);
                 SerializePrettyValue(value.ItemAt(index), depth + 1, output);
                 if (index + 1 < value.Count()) {
@@ -251,7 +277,7 @@ void SerializePrettyValue(const JsonValue& value, size_t depth, String& output) 
             }
             output.AppendCharacter('{');
             output.AppendCharacter('\n');
-            for (size_t index = 0; index < value.Count(); ++index) {
+            for (size_t index = 0; index < value.Count() && !output.overflow; ++index) {
                 const JsonMember& item = value.MemberAt(index);
                 AppendIndent(output, depth + 1);
                 AppendEscapedText(output, item.name);
@@ -534,22 +560,29 @@ bool JsonValue::GetBoolean(const String& name, bool fallback) const noexcept {
 }
 
 String JsonValue::Serialize() const {
-    String output;
-    SerializeCompact(*this, output);
-    return output;
+    return SerializeWithin(SIZE_MAX);
 }
 
 String JsonValue::SerializePretty() const {
-    String output;
-    SerializePrettyValue(*this, 0, output);
-    return output;
+    return SerializeWithin(SIZE_MAX, true);
+}
+
+String JsonValue::SerializeWithin(size_t maximumBytes, bool pretty) const {
+    JsonOutput output{String(), maximumBytes};
+    if (pretty) {
+        SerializePrettyValue(*this, 0, output);
+    } else {
+        SerializeCompact(*this, output);
+    }
+    return output.overflow ? String() : Move(output.text);
 }
 
 namespace {
 
 class JsonParser {
 public:
-    JsonParser(const String& sourceText, JsonParseError& parseError) : source(sourceText), position(0), depth(0), error(parseError) {
+    JsonParser(const String& sourceText, JsonParseError& parseError, const JsonParseLimits& parseLimits)
+        : source(sourceText), position(0), depth(0), error(parseError), limits(parseLimits) {
         SkipByteOrderMark();
     }
 
@@ -570,6 +603,8 @@ private:
     size_t position;
     size_t depth;
     JsonParseError& error;
+    const JsonParseLimits& limits;
+    size_t valueCount = 0;
 
     void SkipByteOrderMark() {
         if (source.Length() >= 3 && static_cast<uint8_t>(source[0]) == 0xEF && static_cast<uint8_t>(source[1]) == 0xBB &&
@@ -596,6 +631,10 @@ private:
 
     bool ParseValue(JsonValue& output) {
         SkipWhitespace();
+        if (valueCount >= limits.maximumValues) {
+            return Fail("too many JSON values", position);
+        }
+        ++valueCount;
         if (position >= source.Length()) {
             return Fail("unexpected end of input", position);
         }
@@ -658,8 +697,13 @@ private:
             output = Move(result);
             return true;
         }
+        size_t memberCount = 0;
         for (;;) {
             SkipWhitespace();
+            if (memberCount >= limits.maximumObjectMembers) {
+                return Fail("too many JSON object members", position);
+            }
+            ++memberCount;
             if (position >= source.Length()) {
                 return Fail("unexpected end of input", position);
             }
@@ -756,6 +800,15 @@ private:
             if (character < 0x20) {
                 return Fail("control character in string", position);
             }
+            if (character >= 0x80) {
+                const size_t length = ValidUtf8Length(source, position);
+                if (length == 0) {
+                    return Fail("invalid UTF-8 in string", position);
+                }
+                output.Append(source.Data() + position, length);
+                position += length;
+                continue;
+            }
             if (character != '\\') {
                 output.AppendCharacter(static_cast<char>(character));
                 ++position;
@@ -800,6 +853,7 @@ private:
                     if (!ParseHex4(escapeOffset, codePoint)) {
                         return false;
                     }
+                    const bool surrogate = codePoint >= 0xD800 && codePoint <= 0xDFFF;
                     if (codePoint >= 0xD800 && codePoint <= 0xDBFF) {
                         bool hasFollowingEscape = position + 1 < source.Length() && source[position] == '\\' && source[position + 1] == 'u';
                         if (hasFollowingEscape) {
@@ -832,6 +886,9 @@ private:
                         }
                     } else if (codePoint >= 0xDC00 && codePoint <= 0xDFFF) {
                         codePoint = 0xFFFD;
+                    }
+                    if (limits.rejectUnpairedSurrogates && surrogate && codePoint == 0xFFFD) {
+                        return Fail("unpaired Unicode surrogate", escapeOffset);
                     }
                     AppendCodePoint(output, codePoint);
                     break;
@@ -950,11 +1007,11 @@ private:
 
 }  // namespace
 
-bool ParseJson(const String& text, JsonValue& output, JsonParseError& error) {
+bool ParseJson(const String& text, JsonValue& output, JsonParseError& error, const JsonParseLimits& limits) {
     output = JsonValue();
     error.byteOffset = 0;
     error.message = String();
-    JsonParser parser(text, error);
+    JsonParser parser(text, error, limits);
     JsonValue result;
     if (!parser.ParseDocument(result)) {
         output = JsonValue();

@@ -11,7 +11,7 @@ namespace HarmonyMcp {
 namespace {
 
 const char* const logReadSchemaText =
-    "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"Bundle name. The app must be running.\"},"
+    "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"Bundle name. The app must be running.\"},"
     "\"processId\":{\"type\":\"integer\",\"minimum\":1},"
     "\"level\":{\"type\":\"string\",\"enum\":[\"debug\",\"info\",\"warn\",\"error\",\"fatal\"],\"description\":\"Lowest level. Default info.\"},"
     "\"tag\":{\"type\":\"string\",\"maxLength\":64},"
@@ -23,10 +23,10 @@ const char* const logReadSchemaText =
     "},\"additionalProperties\":false}";
 
 const char* const crashReadSchemaText =
-    "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"Only files of this app.\"},"
-    "\"file\":{\"type\":\"string\",\"maxLength\":255,\"description\":\"Name of a file from the list.\"},"
+    "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":128,\"description\":\"Only files of this app.\"},"
+    "\"file\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":255,\"description\":\"Name of a file from the list.\"},"
     "\"latest\":{\"type\":\"boolean\",\"description\":\"Show the newest file instead of the list.\"},"
-    "\"maximumBytes\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":200000,\"description\":\"Largest part of the file text in the answer. Default 6000.\"},"
+    "\"maximumBytes\":{\"type\":\"integer\",\"minimum\":500,\"maximum\":200000,\"description\":\"Only this initial part of the file is used for the content, reason, message and stack. Default 6000 bytes.\"},"
     "\"device\":{\"type\":\"string\",\"description\":\"Serial from device_list. Needed only when several devices are connected.\"}"
     "},\"additionalProperties\":false}";
 
@@ -54,13 +54,16 @@ public:
             return ToolResult::Failure(String("Use either app or processId."));
         }
         LogQuery query;
-        if (!app.IsEmpty()) {
-            if (!IsValidBundleName(app)) {
-                return ToolResult::Failure(String("The name of the app is not valid: ") + app);
-            }
+        if (arguments.Find("app") != nullptr && !IsValidBundleName(app)) {
+            return ToolResult::Failure(String("The name of the app is not valid: ") + app);
         }
-        if (processIdMember != nullptr && processIdMember->IsInteger()) {
-            query.processIds.Push(processIdMember->AsInteger(0));
+        if (processIdMember != nullptr) {
+            // JSON Schema also accepts integral doubles. An explicit filter must never become an unfiltered read.
+            const int64_t processId = processIdMember->AsInteger(0);
+            if (processId <= 0) {
+                return ToolResult::Failure("processId must be a positive integer.");
+            }
+            query.processIds.Push(processId);
         }
         query.minimumLevel = arguments.GetText(String("level"), String("info"));
         query.tag = arguments.GetText(String("tag"));
@@ -68,10 +71,10 @@ public:
         query.sinceSeconds = arguments.GetInteger(String("sinceSeconds"), 0);
         query.limit = static_cast<size_t>(arguments.GetInteger(String("limit"), 200));
         query.applicationOnly = !arguments.GetBoolean(String("includeSystem"), app.IsEmpty());
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         if (!app.IsEmpty()) {
@@ -92,6 +95,24 @@ public:
         if (!deviceLog.Read(query, answer, problem)) {
             return ToolResult::Failure(problem);
         }
+        if (!app.IsEmpty() && !answer.lines.IsEmpty()) {
+            Array<int64_t> after;
+            if (!AppClient(client, serial).FindProcesses(app, after, problem)) {
+                return ToolResult::Failure(problem);
+            }
+            for (int64_t pid : query.processIds) {
+                bool present = false;
+                for (int64_t current : after) {
+                    if (current == pid) {
+                        present = true;
+                        break;
+                    }
+                }
+                if (!present) {
+                    return ToolResult::Failure("An app process changed during log collection. Retry with a stable app.");
+                }
+            }
+        }
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
         if (!app.IsEmpty()) {
@@ -103,7 +124,7 @@ public:
         }
         data.SetInteger(String("matchCount"), static_cast<int64_t>(answer.matchCount));
         data.Set(String("lines"), TextArrayToJson(answer.lines));
-        data.SetBoolean(String("truncated"), answer.matchCount > answer.lines.Count());
+        data.SetBoolean(String("truncated"), answer.linesCut || answer.matchCount > answer.lines.Count());
         return ToolResult::SuccessWithData(data);
     }
 };
@@ -127,17 +148,20 @@ public:
         const String app = arguments.GetText(String("app"));
         const String fileName = arguments.GetText(String("file"));
         const bool latest = arguments.GetBoolean(String("latest"), false);
+        if (arguments.Find("file") && fileName.IsEmpty()) {
+            return ToolResult::Failure("A crash file name must not be empty.");
+        }
         if (!fileName.IsEmpty() && latest) {
             return ToolResult::Failure(String("Use either file or latest."));
         }
-        if (!app.IsEmpty() && !IsValidBundleName(app)) {
+        if (arguments.Find("app") != nullptr && !IsValidBundleName(app)) {
             return ToolResult::Failure(String("The name of the app is not valid: ") + app);
         }
         const int64_t maximumBytes = arguments.GetInteger(String("maximumBytes"), 6000);
-        const HdcClient client(*context.configuration, context.cancellation);
+        HdcClient client(*context.configuration, context.cancellation);
         String serial;
         String problem;
-        if (!client.SelectDevice(arguments.GetText(String("device")), serial, problem)) {
+        if (!client.SelectBoundDevice(arguments.GetText(String("device")), serial, problem)) {
             return ToolResult::Failure(problem);
         }
         const DeviceLog deviceLog(client, serial);
@@ -176,18 +200,23 @@ public:
             }
             selectedName = entries[0].fileName;
         }
+        CrashEntry entry;
+        if (!ParseCrashName(selectedName, entry)) {
+            return ToolResult::Failure(String("This is not the name of a crash file: ") + selectedName);
+        }
+        if (!CrashMatchesApp(entry, app)) {
+            return ToolResult::Failure(String("The selected crash file does not belong to ") + app + ".");
+        }
         CrashReport report;
         if (!deviceLog.ReadCrash(selectedName, static_cast<size_t>(maximumBytes), report, problem)) {
             return ToolResult::Failure(problem);
         }
-        CrashEntry entry;
-        const bool hasEntry = ParseCrashName(selectedName, entry);
         JsonValue data = JsonValue::NewObject();
         data.SetText(String("device"), serial);
         data.SetText(String("file"), selectedName);
-        data.SetText(String("kind"), hasEntry ? entry.kind : String());
-        data.SetText(String("process"), hasEntry ? entry.processName : String());
-        data.SetText(String("time"), hasEntry ? entry.time : String());
+        data.SetText(String("kind"), entry.kind);
+        data.SetText(String("process"), entry.processName);
+        data.SetText(String("time"), entry.time);
         data.SetText(String("reason"), report.reason);
         if (!report.message.IsEmpty()) {
             data.SetText(String("message"), report.message);
